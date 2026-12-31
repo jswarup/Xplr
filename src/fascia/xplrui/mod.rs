@@ -1,3 +1,4 @@
+// mod.rs ---------------------------------------------------------------------------------------------------------
 mod icons;
 mod listing;
 mod navigation;
@@ -19,6 +20,8 @@ pub use icons::IconTheme;
 pub use navigation::places;
 use style::*;
 pub use style::{configure, window_icon};
+
+// Desktop UI layout, panels, image preview pane and modal dialogs.
 
 fn area(x: f32, y: f32, w: f32, h: f32) -> Rect {
     Rect::from_min_size(pos2(x, y), vec2(w, h))
@@ -51,7 +54,7 @@ impl Explorer {
             .show(ctx, |ui| {
                 if self.busy()
                     || self.dialog.is_some()
-                    || self.preview.expanded
+                    || self.preview.expanded()
                     || self.preview.saving()
                 {
                     ui.disable();
@@ -68,7 +71,7 @@ impl Explorer {
                 self.editor = None;
                 self.refresh(ctx);
             } else if let Some(path) = editor.document_path().map(PathBuf::from)
-                && path.parent() != Some(self.browser.folder.as_path())
+                && path.parent() != Some(self.browser.folder())
                 && !self.busy()
                 && self.error.is_none()
             {
@@ -132,9 +135,9 @@ impl Explorer {
                 let bar = area(side, bottom, w - side, 34.);
                 ui.painter().rect_filled(bar, 0, PALE);
                 line(ui, bar.left_top(), bar.right_top());
-                let mut status = count(self.browser.visible.len());
-                if !self.browser.selected.is_empty() {
-                    status += &format!("     •     {} selected", self.browser.selected.len());
+                let mut status = count(self.browser.visible_len());
+                if self.browser.has_selection() {
+                    status += &format!("     •     {} selected", self.browser.selected_count());
                 }
                 label(ui, bar.shrink2(vec2(22., 0.)), &status, 13., MUTED);
                 let note = if self.busy() {
@@ -160,7 +163,7 @@ impl Explorer {
     }
 
     fn image_pane(&mut self, ctx: &Context, path: &std::path::Path) {
-        let mut back = !self.preview.expanded && ctx.input(|i| i.key_pressed(Key::Escape));
+        let mut back = !self.preview.expanded() && ctx.input(|i| i.key_pressed(Key::Escape));
         CentralPanel::default()
             .frame(Frame::new().fill(WHITE).inner_margin(18))
             .show(ctx, |ui| {
@@ -194,7 +197,7 @@ impl Explorer {
                 self.refresh(ctx);
             }
         }
-        if std::mem::take(&mut self.preview.saved_copy) && !back {
+        if self.preview.take_saved_copy() && !back {
             self.refresh(ctx);
         }
     }
@@ -272,10 +275,12 @@ impl Explorer {
             let change = match self.dialog.take().unwrap() {
                 Dialog::Create => Change::NewFolder(self.input.clone()),
                 Dialog::Rename(path) => Change::Rename(path, self.input.clone()),
-                Dialog::Move(paths) => Change::Move(paths, self.browser.folder.join(&self.input)),
+                Dialog::Move(paths) => Change::Move(paths, self.browser.folder().join(&self.input)),
                 Dialog::Trash(paths) => Change::Trash(paths),
             };
             self.change(ctx, change);
         }
     }
 }
+
+//-------------------------------------------------------------------------------------------------

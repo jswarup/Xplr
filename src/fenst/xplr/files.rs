@@ -1,3 +1,4 @@
+// files.rs -------------------------------------------------------------------------------------------------------
 use std::{
     ffi::OsString,
     fs::{self, File, Metadata},
@@ -8,6 +9,9 @@ use std::{
 
 use chrono::{DateTime, Local};
 
+// Filesystem entry metadata, validation, clipboard operations and formatting helpers.
+
+/// Metadata record for a single folder entry shown in the listing.
 pub struct Entry {
     pub path: PathBuf,
     pub name: String,
@@ -174,12 +178,16 @@ pub fn validate_name(name: &str) -> io::Result<()> {
     Ok(())
 }
 
+//-------------------------------------------------------------------------------------------------
+
+/// Internal clipboard record holding copied or cut paths.
 #[derive(Clone)]
 pub struct Clipboard {
     pub paths: Vec<PathBuf>,
     pub cut: bool,
 }
 
+/// Filesystem mutation requested by the user and executed off the UI thread.
 pub enum Change {
     NewFolder(String),
     Rename(PathBuf, String),
@@ -326,3 +334,5 @@ fn copy_tree(from: &Path, to: &Path, staging: &same_file::Handle) -> io::Result<
     }
     Ok(())
 }
+
+//-------------------------------------------------------------------------------------------------

@@ -1,3 +1,4 @@
+// app.rs ---------------------------------------------------------------------------------------------------------
 use eframe::egui::{Context, Event, Key};
 use std::{
     io,
@@ -12,6 +13,9 @@ use crate::{
     ui::places,
 };
 
+// Shared desktop application state, background file loading and command coordination.
+
+/// Modal action waiting for user confirmation in the desktop UI.
 pub enum Dialog {
     Create,
     Rename(PathBuf),
@@ -19,6 +23,7 @@ pub enum Dialog {
     Trash(Vec<PathBuf>),
 }
 
+/// Completed background folder read waiting to be applied on the UI thread.
 struct Load {
     folder: PathBuf,
     travel: Travel,
@@ -26,6 +31,7 @@ struct Load {
     selection: io::Result<Vec<PathBuf>>,
 }
 
+/// Shared desktop application state owning browser, tree, editor, preview and dialog state.
 pub struct Explorer {
     pub classic: bool,
     pub icon_theme: crate::ui::IconTheme,
@@ -140,7 +146,7 @@ impl Explorer {
                         if let Ok(paths) = load.selection.as_ref() {
                             self.browser.restore(paths.clone());
                             if load.travel != Travel::Refresh {
-                                self.browser.reveal = Some(0);
+                                self.browser.reveal_start();
                             }
                         }
                     }
@@ -163,8 +169,8 @@ impl Explorer {
         self.editor = None;
         self.image = None;
         self.preview.invalidate();
-        if path == self.browser.folder {
-            self.browser.reveal = self.browser.cursor;
+        if path == self.browser.folder() {
+            self.browser.reveal_cursor();
             self.refresh(ctx);
         } else {
             self.load(ctx, path, Travel::Visit, None);
@@ -172,7 +178,12 @@ impl Explorer {
     }
 
     pub fn refresh(&mut self, ctx: &Context) {
-        self.load(ctx, self.browser.folder.clone(), Travel::Refresh, None);
+        self.load(
+            ctx,
+            self.browser.folder().to_path_buf(),
+            Travel::Refresh,
+            None,
+        );
     }
 
     pub fn follow_document(&mut self, ctx: &Context, path: &Path) {
@@ -183,9 +194,9 @@ impl Explorer {
 
     pub fn history(&mut self, ctx: &Context, back: bool) {
         let (stack, travel) = if back {
-            (&self.browser.back, Travel::Back)
+            (self.browser.back(), Travel::Back)
         } else {
-            (&self.browser.forward, Travel::Forward)
+            (self.browser.forward(), Travel::Forward)
         };
         if let Some(path) = stack.last() {
             self.load(ctx, path.clone(), travel, None);
@@ -199,7 +210,7 @@ impl Explorer {
     }
 
     pub fn edit_address(&mut self) {
-        self.address = Some(self.browser.folder.to_string_lossy().into_owned());
+        self.address = Some(self.browser.folder().to_string_lossy().into_owned());
         self.focus_address = true;
     }
 
@@ -210,7 +221,7 @@ impl Explorer {
         {
             home.join(tail)
         } else {
-            self.browser.folder.join(path)
+            self.browser.folder().join(path)
         };
         match std::path::absolute(target) {
             Ok(path) => self.visit(ctx, path),
@@ -225,7 +236,7 @@ impl Explorer {
     }
 
     pub fn view_file(&mut self, index: usize) {
-        let file = &self.browser.entries[index];
+        let file = &self.browser.entries()[index];
         if file.folder || self.viewing() == Some(&file.path) {
             return;
         }
@@ -262,10 +273,10 @@ impl Explorer {
     }
 
     pub fn view_selected(&mut self) {
-        if self.browser.selected.len() == 1
-            && let Some(&pos) = self.browser.selected.first()
+        if self.browser.selected_count() == 1
+            && let Some(pos) = self.browser.first_selected()
         {
-            self.view_file(self.browser.visible[pos]);
+            self.view_file(self.browser.visible_entry_index(pos));
         }
     }
 
@@ -284,7 +295,7 @@ impl Explorer {
         }
         self.load(
             ctx,
-            self.browser.folder.clone(),
+            self.browser.folder().to_path_buf(),
             Travel::Refresh,
             Some(change),
         );
@@ -294,7 +305,7 @@ impl Explorer {
         if self.browser.is_pc() {
             return;
         }
-        if self.browser.selected.is_empty() {
+        if !self.browser.has_selection() {
             return;
         }
         let paths = self.browser.selection();
@@ -319,7 +330,7 @@ impl Explorer {
             return;
         }
         self.input = match &dialog {
-            Dialog::Move(_) => self.browser.folder.display().to_string(),
+            Dialog::Move(_) => self.browser.folder().display().to_string(),
             Dialog::Rename(path) => path
                 .file_name()
                 .unwrap_or_default()
@@ -333,30 +344,30 @@ impl Explorer {
     }
 
     pub fn rename(&mut self) {
-        if self.browser.selected.len() == 1 {
+        if self.browser.selected_count() == 1 {
             self.prompt(Dialog::Rename(self.browser.selection().remove(0)));
         }
     }
 
     pub fn trash(&mut self) {
-        if !self.browser.selected.is_empty() {
+        if self.browser.has_selection() {
             self.prompt(Dialog::Trash(self.browser.selection()));
         }
     }
 
     pub fn move_to(&mut self) {
-        if !self.browser.selected.is_empty() {
+        if self.browser.has_selection() {
             self.prompt(Dialog::Move(self.browser.selection()));
         }
     }
 
     pub fn copy_path(&mut self, ctx: &Context) {
-        if self.browser.is_pc() && self.browser.selected.is_empty() {
+        if self.browser.is_pc() && !self.browser.has_selection() {
             return;
         }
         let mut paths = self.browser.selection();
         if paths.is_empty() {
-            paths.push(self.browser.folder.clone());
+            paths.push(self.browser.folder().to_path_buf());
         }
         ctx.copy_text(clipboard_text(&paths));
         self.clipboard = None;
@@ -371,12 +382,14 @@ impl Explorer {
     pub fn terminal_here(&mut self) {
         let target = self
             .browser
-            .selected
-            .first()
-            .filter(|_| self.browser.selected.len() == 1)
-            .map(|i| self.browser.entry(*i))
+            .first_selected()
+            .filter(|_| self.browser.selected_count() == 1)
+            .map(|i| self.browser.entry(i))
             .filter(|entry| entry.folder)
-            .map_or_else(|| self.browser.folder.clone(), |entry| entry.path.clone());
+            .map_or_else(
+                || self.browser.folder().to_path_buf(),
+                |entry| entry.path.clone(),
+            );
         self.terminal(&target);
     }
 
@@ -390,11 +403,11 @@ impl Explorer {
     }
 
     pub fn find_in_files(&mut self) {
-        if self.browser.is_pc() && self.browser.selected.len() != 1 {
+        if self.browser.is_pc() && self.browser.selected_count() != 1 {
             return;
         }
-        let path = if self.browser.selected.len() == 1 {
-            let item = self.browser.entry(*self.browser.selected.first().unwrap());
+        let path = if self.browser.selected_count() == 1 {
+            let item = self.browser.entry(self.browser.first_selected().unwrap());
             if !item.folder {
                 self.edit();
                 if let Some(editor) = &mut self.editor {
@@ -404,7 +417,7 @@ impl Explorer {
             }
             item.path.clone()
         } else {
-            self.browser.folder.clone()
+            self.browser.folder().to_path_buf()
         };
         self.editor = Some(crate::editor::Editor::folder(path));
     }
@@ -478,20 +491,18 @@ impl Explorer {
                         Key::ArrowLeft if self.grid => self.browser.step(-1, m.shift),
                         Key::ArrowRight if self.grid => self.browser.step(1, m.shift),
                         Key::Space if m.is_none() => self.view_selected(),
-                        Key::Enter if self.browser.selected.len() == 1 => {
-                            self.open(ctx, *self.browser.selected.first().unwrap())
+                        Key::Enter if self.browser.selected_count() == 1 => {
+                            self.open(ctx, self.browser.first_selected().unwrap())
                         }
-                        Key::A if m.command => {
-                            self.browser.selected.extend(0..self.browser.visible.len())
-                        }
+                        Key::A if m.command => self.browser.select_all(),
                         Key::N if m.command && m.shift => self.prompt(Dialog::Create),
                         Key::F2 => self.rename(),
                         Key::Delete => self.trash(),
                         Key::Escape => {
-                            if self.browser.query.is_empty() {
+                            if self.browser.query().is_empty() {
                                 self.browser.clear();
                             } else {
-                                self.browser.query.clear();
+                                self.browser.clear_query();
                                 self.browser.filter();
                             }
                             self.error = None;
@@ -518,3 +529,5 @@ impl eframe::App for Explorer {
         self.draw(ctx);
     }
 }
+
+//-------------------------------------------------------------------------------------------------

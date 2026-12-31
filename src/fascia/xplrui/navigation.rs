@@ -1,4 +1,7 @@
+// navigation.rs --------------------------------------------------------------------------------------------------
 use super::*;
+
+// Navigation bar, address input, quick places and shortcuts.
 
 pub fn places() -> Vec<(&'static str, String, PathBuf)> {
     let mut result = Vec::new();
@@ -77,7 +80,7 @@ impl Explorer {
             }
             ui.separator();
             if ui
-                .checkbox(&mut self.browser.show_hidden, "Show hidden items")
+                .checkbox(self.browser.show_hidden_mut(), "Show hidden items")
                 .changed()
             {
                 self.browser.filter();
@@ -98,11 +101,11 @@ impl Explorer {
         let ctx = ui.ctx().clone();
         let b = &self.browser;
         let buttons = [
-            (ic::ARROW_LEFT, "Back   Alt+Left", !b.back.is_empty()),
+            (ic::ARROW_LEFT, "Back   Alt+Left", !b.back().is_empty()),
             (
                 ic::ARROW_RIGHT,
                 "Forward   Alt+Right",
-                !b.forward.is_empty(),
+                !b.forward().is_empty(),
             ),
             (ic::ARROW_UP, "Up   Alt+Up", b.parent().is_some()),
             (ic::ARROW_CLOCKWISE, "Refresh   F5", true),
@@ -139,22 +142,23 @@ impl Explorer {
             18.,
             MUTED,
         );
+        let hint = if crate::platform::is_pc(self.browser.folder()) {
+            "Search drives"
+        } else {
+            "Search folder"
+        };
         let edit = ui.put(
             area(search.left() + 34., y + 4., search.width() - 60., 26.),
-            TextEdit::singleline(&mut self.browser.query)
+            TextEdit::singleline(self.browser.query_mut())
                 .id(search_id)
                 .frame(false)
-                .hint_text(if crate::platform::is_pc(&self.browser.folder) {
-                    "Search drives"
-                } else {
-                    "Search folder"
-                }),
+                .hint_text(hint),
         );
         if self.focus_search {
-            focus_all(ui, &edit, self.browser.query.chars().count());
+            focus_all(ui, &edit, self.browser.query().chars().count());
             self.focus_search = false;
         }
-        let clear = !self.browser.query.is_empty()
+        let clear = !self.browser.query().is_empty()
             && icon_button(
                 ui,
                 area(search.right() - 29., y + 4., 26., 26.),
@@ -164,7 +168,7 @@ impl Explorer {
                 false,
             );
         if clear || (focused && ui.input(|i| i.key_pressed(Key::Escape))) {
-            self.browser.query.clear();
+            self.browser.clear_query();
             self.browser.filter();
         } else if edit.changed() {
             self.browser.filter();
@@ -224,7 +228,7 @@ impl Explorer {
         );
         let mut room = r.width() - 48.;
         let mut crumbs = vec![];
-        for p in self.browser.folder.ancestors() {
+        for p in self.browser.folder().ancestors() {
             let name = p.file_name().unwrap_or(p.as_os_str()).to_string_lossy();
             let width = ui
                 .painter()
@@ -240,7 +244,7 @@ impl Explorer {
         }
         let mut x = r.left() + 35.;
         for (path, name, width) in crumbs.into_iter().rev() {
-            let last = path == self.browser.folder;
+            let last = path == self.browser.folder();
             let crumb = area(x, r.top() + 5., width, 28.);
             if !last {
                 let res = ui
@@ -283,3 +287,5 @@ impl Explorer {
         }
     }
 }
+
+//-------------------------------------------------------------------------------------------------

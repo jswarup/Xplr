@@ -1,3 +1,4 @@
+// main.rs --------------------------------------------------------------------------------------------------------
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod app;
@@ -8,6 +9,8 @@ mod pedestel;
 use eframe::egui;
 use fascia::xplrui as ui;
 use fenst::xplr::{browser, editor, files, platform, preview, search, tree};
+
+// Desktop application entry point and native window setup.
 
 fn main() -> eframe::Result {
     let folder = std::env::args_os()
@@ -30,3 +33,5 @@ fn main() -> eframe::Result {
         }),
     )
 }
+
+//-------------------------------------------------------------------------------------------------

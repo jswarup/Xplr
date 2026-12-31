@@ -1,3 +1,4 @@
+// editor.rs ------------------------------------------------------------------------------------------------------
 use crate::search::{self, Query, Results};
 use crate::ui::style::{BLUE, BORDER, MUTED, PALE, WHITE};
 use eframe::egui::*;
@@ -14,47 +15,50 @@ use std::{
     thread,
 };
 
+// Built-in text editor pane with find, replace and folder-wide replacement workflows.
+
+/// Open text buffer, its original disk contents and current match positions.
 struct Document {
-    path: PathBuf,
-    original: String,
-    text: String,
-    matches: Vec<Range<usize>>,
-    current: usize,
-    reveal: bool,
+    _path: PathBuf,
+    _original: String,
+    _text: String,
+    _matches: Vec<Range<usize>>,
+    _current: usize,
+    _reveal: bool,
 }
 
 impl Document {
     fn open(path: &Path) -> io::Result<Self> {
         let original = search::read(path)?;
         Ok(Self {
-            path: path.into(),
-            text: original.clone(),
-            original,
-            matches: vec![],
-            current: 0,
-            reveal: false,
+            _path: path.into(),
+            _text: original.clone(),
+            _original: original,
+            _matches: vec![],
+            _current: 0,
+            _reveal: false,
         })
     }
 
     fn save(&mut self) -> io::Result<()> {
-        if self.original == self.text {
+        if self._original == self._text {
             return Ok(());
         }
-        if self.original.contains("\r\n") && !self.original.replace("\r\n", "").contains('\n') {
-            self.text = self.text.replace("\r\n", "\n").replace('\n', "\r\n");
+        if self._original.contains("\r\n") && !self._original.replace("\r\n", "").contains('\n') {
+            self._text = self._text.replace("\r\n", "\n").replace('\n', "\r\n");
         }
-        search::save(&self.path, &self.original, &self.text)?;
-        self.original.clone_from(&self.text);
+        search::save(&self._path, &self._original, &self._text)?;
+        self._original.clone_from(&self._text);
         Ok(())
     }
 
     fn find(&mut self, query: &Query) -> Result<(), String> {
-        self.current = 0;
-        self.matches.clear();
+        self._current = 0;
+        self._matches.clear();
         if !query.find.is_empty() {
-            self.matches = query
+            self._matches = query
                 .compile()?
-                .find_iter(&self.text)
+                .find_iter(&self._text)
                 .map(|m| m.range())
                 .collect();
         }
@@ -62,14 +66,14 @@ impl Document {
     }
 
     fn body(&mut self, ui: &mut Ui) -> bool {
-        let id = Id::new(("document", &self.path));
+        let id = Id::new(("document", &self._path));
         let mut changed = false;
         let width = ui.available_width();
         ScrollArea::both()
             .id_salt(id)
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                let mut output = TextEdit::multiline(&mut self.text)
+                let mut output = TextEdit::multiline(&mut self._text)
                     .id(id)
                     .code_editor()
                     .margin(Margin {
@@ -109,13 +113,13 @@ impl Document {
                     .vline(origin.x - 10., clip.y_range(), Stroke::new(1_f32, BORDER));
                 if output.response.changed() {
                     changed = true;
-                    self.matches.clear();
-                    self.current = 0;
+                    self._matches.clear();
+                    self._current = 0;
                 }
-                if let Some(range) = self.matches.get(self.current) {
-                    let from = text::CCursor::new(self.text[..range.start].chars().count());
+                if let Some(range) = self._matches.get(self._current) {
+                    let from = text::CCursor::new(self._text[..range.start].chars().count());
                     let to =
-                        text::CCursor::new(from.index + self.text[range.clone()].chars().count());
+                        text::CCursor::new(from.index + self._text[range.clone()].chars().count());
                     let position = |cursor| {
                         output
                             .galley
@@ -131,14 +135,14 @@ impl Document {
                             Color32::from_rgba_unmultiplied(255, 186, 0, 90),
                         );
                     }
-                    if self.reveal {
+                    if self._reveal {
                         output
                             .state
                             .cursor
                             .set_char_range(Some(text::CCursorRange::two(from, to)));
                         output.state.store(ui.ctx(), id);
                         ui.scroll_to_rect(a, Some(Align::Center));
-                        self.reveal = false;
+                        self._reveal = false;
                     }
                 }
             });
@@ -146,61 +150,63 @@ impl Document {
     }
 }
 
+/// Result sent back from a background folder search or replacement worker.
 enum Outcome {
     Search(Results),
     Replaced(String),
 }
 
+/// Owns the active document, search query, background worker channel and dialog flags.
 #[derive(Default)]
 pub struct Editor {
-    root: Option<PathBuf>,
-    doc: Option<Document>,
-    query: Query,
-    replace: String,
-    preserve: bool,
-    focus: bool,
-    note: String,
-    results: Option<Results>,
-    pending: Option<Receiver<Outcome>>,
-    cancel: Arc<AtomicBool>,
-    replacing: bool,
-    confirm: bool,
-    discard: bool,
+    _root: Option<PathBuf>,
+    _doc: Option<Document>,
+    _query: Query,
+    _replace: String,
+    _preserve: bool,
+    _focus: bool,
+    _note: String,
+    _results: Option<Results>,
+    _pending: Option<Receiver<Outcome>>,
+    _cancel: Arc<AtomicBool>,
+    _replacing: bool,
+    _confirm: bool,
+    _discard: bool,
 }
 
 impl Editor {
     pub fn document_path(&self) -> Option<&Path> {
-        self.doc.as_ref().map(|d| d.path.as_path())
+        self._doc.as_ref().map(|d| d._path.as_path())
     }
 
     pub fn can_leave(&mut self) -> bool {
-        if self.replacing || self.discard || self.confirm {
+        if self._replacing || self._discard || self._confirm {
             return false;
         }
-        if self.doc.as_ref().is_some_and(|d| d.text != d.original) {
-            self.note =
+        if self._doc.as_ref().is_some_and(|d| d._text != d._original) {
+            self._note =
                 "Save your edits or use Back to discard them before switching files.".into();
             return false;
         }
-        self.cancel.store(true, Ordering::Relaxed);
+        self._cancel.store(true, Ordering::Relaxed);
         true
     }
 
     pub fn focus_find(&mut self) {
-        self.focus = true;
+        self._focus = true;
     }
 
     pub fn report_error(&mut self, message: String) {
-        self.note = message;
+        self._note = message;
     }
 
     pub fn clear_document(&mut self) {
-        self.doc = None;
-        self.note.clear();
+        self._doc = None;
+        self._note.clear();
     }
 
     pub fn in_folder_search(&self) -> bool {
-        self.root.is_some()
+        self._root.is_some()
     }
 
     pub fn open(path: &Path) -> io::Result<Self> {
@@ -211,24 +217,24 @@ impl Editor {
 
     pub fn open_document(&mut self, path: &Path, index: usize) -> io::Result<()> {
         let mut doc = Document::open(path)?;
-        self.note = doc.find(&self.query).err().unwrap_or_default();
-        doc.current = index.min(doc.matches.len().saturating_sub(1));
-        doc.reveal = !doc.matches.is_empty();
-        self.doc = Some(doc);
+        self._note = doc.find(&self._query).err().unwrap_or_default();
+        doc._current = index.min(doc._matches.len().saturating_sub(1));
+        doc._reveal = !doc._matches.is_empty();
+        self._doc = Some(doc);
         Ok(())
     }
 
     pub fn folder(path: PathBuf) -> Self {
         Self {
-            root: Some(path),
-            focus: true,
+            _root: Some(path),
+            _focus: true,
             ..Self::default()
         }
     }
     fn start(&mut self, ctx: &Context, operation: impl FnOnce() -> Outcome + Send + 'static) {
         let (tx, rx) = mpsc::channel();
         let ctx = ctx.clone();
-        self.pending = Some(rx);
+        self._pending = Some(rx);
         thread::spawn(move || {
             let _ = tx.send(operation());
             ctx.request_repaint();
@@ -236,29 +242,29 @@ impl Editor {
     }
 
     fn poll(&mut self) {
-        let Some(rx) = &self.pending else { return };
+        let Some(rx) = &self._pending else { return };
         match rx.try_recv() {
             Ok(Outcome::Search(results)) => {
-                self.note.clear();
-                self.results = Some(results);
+                self._note.clear();
+                self._results = Some(results);
             }
-            Ok(Outcome::Replaced(message)) => self.note = message,
+            Ok(Outcome::Replaced(message)) => self._note = message,
             Err(TryRecvError::Empty) => return,
-            Err(TryRecvError::Disconnected) => self.note = "Operation interrupted.".into(),
+            Err(TryRecvError::Disconnected) => self._note = "Operation interrupted.".into(),
         }
-        self.pending = None;
-        self.replacing = false;
+        self._pending = None;
+        self._replacing = false;
     }
 
     fn start_search(&mut self, ctx: &Context) {
-        match self.query.compile() {
-            Err(e) => self.note = e,
+        match self._query.compile() {
+            Err(e) => self._note = e,
             Ok(re) => {
-                self.note = "Searching…".into();
-                self.results = None;
-                let root = self.root.clone().unwrap();
-                self.cancel = Arc::default();
-                let cancel = self.cancel.clone();
+                self._note = "Searching…".into();
+                self._results = None;
+                let root = self._root.clone().unwrap();
+                self._cancel = Arc::default();
+                let cancel = self._cancel.clone();
                 self.start(ctx, move || {
                     Outcome::Search(search::scan(&root, &re, cancel))
                 });
@@ -267,30 +273,30 @@ impl Editor {
     }
 
     fn run_replace(&mut self, ctx: &Context) {
-        let results = self.results.take().unwrap();
-        let query = self.query.clone();
-        let replacement = self.replace.clone();
-        let preserve = self.preserve;
-        self.replacing = true;
-        self.note = "Replacing…".into();
+        let results = self._results.take().unwrap();
+        let query = self._query.clone();
+        let replacement = self._replace.clone();
+        let preserve = self._preserve;
+        self._replacing = true;
+        self._note = "Replacing…".into();
         self.start(ctx, move || {
             Outcome::Replaced(search::replace_files(results, query, replacement, preserve))
         });
     }
 
     fn save(&mut self) {
-        if let Some(doc) = &mut self.doc {
-            self.note = match doc.save() {
+        if let Some(doc) = &mut self._doc {
+            self._note = match doc.save() {
                 Ok(()) => "Saved".into(),
                 Err(e) => format!("Could not save. {e}"),
             };
-            let _ = doc.find(&self.query);
-            self.results = None;
+            let _ = doc.find(&self._query);
+            self._results = None;
         }
     }
 
     fn find_bar(&mut self, ui: &mut Ui) {
-        let previous = self.query.clone();
+        let previous = self._query.clone();
         let mut run = false;
         let mut step = 0isize;
         let mut replace = false;
@@ -298,24 +304,24 @@ impl Editor {
         ui.horizontal_wrapped(|ui| {
             ui.label("Find");
             let search = ui.add(
-                TextEdit::singleline(&mut self.query.find)
+                TextEdit::singleline(&mut self._query.find)
                     .background_color(PALE)
                     .margin(Margin::symmetric(9, 6))
                     .desired_width(226.)
                     .hint_text("Find text"),
             );
-            if self.focus {
+            if self._focus {
                 search.request_focus();
-                self.focus = false;
+                self._focus = false;
             }
             run = search.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-            ui.toggle_value(&mut self.query.case, "Aa")
+            ui.toggle_value(&mut self._query.case, "Aa")
                 .on_hover_text("Match case");
-            ui.toggle_value(&mut self.query.whole, "Word")
+            ui.toggle_value(&mut self._query.whole, "Word")
                 .on_hover_text("Whole words");
-            ui.toggle_value(&mut self.query.regex, ".*")
+            ui.toggle_value(&mut self._query.regex, ".*")
                 .on_hover_text("Regular expression");
-            if let Some(doc) = &self.doc {
+            if let Some(doc) = &self._doc {
                 if ui.button(ic::ARROW_UP).on_hover_text("Previous").clicked() {
                     step = -1;
                 }
@@ -325,11 +331,11 @@ impl Editor {
                 {
                     step = 1;
                 }
-                let n = doc.matches.len();
+                let n = doc._matches.len();
                 ui.label(if n == 0 {
                     "No matches".into()
                 } else {
-                    format!("{} of {n}", doc.current + 1)
+                    format!("{} of {n}", doc._current + 1)
                 });
             } else {
                 run |= ui
@@ -340,64 +346,65 @@ impl Editor {
         ui.horizontal_wrapped(|ui| {
             ui.label("With");
             ui.add(
-                TextEdit::singleline(&mut self.replace)
+                TextEdit::singleline(&mut self._replace)
                     .background_color(PALE)
                     .margin(Margin::symmetric(9, 6))
                     .desired_width(226.)
                     .hint_text("Replace with"),
             );
-            ui.checkbox(&mut self.preserve, "Preserve case");
-            if self.doc.is_some() {
+            ui.checkbox(&mut self._preserve, "Preserve case");
+            if self._doc.is_some() {
                 replace = ui.button("Replace").clicked();
                 all = ui
                     .add(Button::new(RichText::new("Replace all").color(WHITE)).fill(BLUE))
                     .clicked();
             } else {
                 let enabled = self
-                    .results
+                    ._results
                     .as_ref()
                     .is_some_and(|r| !r.limited && r.files.iter().any(|f| f.included))
-                    && previous == self.query;
+                    && previous == self._query;
                 if ui
                     .add_enabled(enabled, Button::new("Replace in selected files…"))
                     .clicked()
                 {
-                    self.confirm = true;
+                    self._confirm = true;
                 }
             }
         });
-        if previous != self.query {
-            self.note.clear();
-            self.results = None;
+        if previous != self._query {
+            self._note.clear();
+            self._results = None;
         }
-        if let Some(doc) = &mut self.doc {
-            if previous != self.query || (doc.matches.is_empty() && (step != 0 || replace || all)) {
-                if let Err(e) = doc.find(&self.query) {
-                    self.note = e;
+        if let Some(doc) = &mut self._doc {
+            if previous != self._query || (doc._matches.is_empty() && (step != 0 || replace || all))
+            {
+                if let Err(e) = doc.find(&self._query) {
+                    self._note = e;
                 }
-                doc.reveal = true;
+                doc._reveal = true;
             } else if step != 0 {
-                doc.current =
-                    (doc.current as isize + step).rem_euclid(doc.matches.len() as isize) as usize;
-                doc.reveal = true;
+                doc._current =
+                    (doc._current as isize + step).rem_euclid(doc._matches.len() as isize) as usize;
+                doc._reveal = true;
             }
-            if !doc.matches.is_empty() && (replace || all) {
-                let current = doc.current;
-                let n = if all { doc.matches.len() } else { 1 };
-                match self.query.replace(
-                    &doc.text,
-                    &self.replace,
-                    self.preserve,
+            if !doc._matches.is_empty() && (replace || all) {
+                let current = doc._current;
+                let n = if all { doc._matches.len() } else { 1 };
+                match self._query.replace(
+                    &doc._text,
+                    &self._replace,
+                    self._preserve,
                     replace.then_some(current),
                 ) {
                     Ok(text) => {
-                        doc.text = text;
-                        let _ = doc.find(&self.query);
-                        doc.current = current.min(doc.matches.len().saturating_sub(1));
-                        doc.reveal = true;
-                        self.note = format!("{n} replacements. Save to write changes.");
+                        doc._text = text;
+                        let _ = doc.find(&self._query);
+                        doc._current = current.min(doc._matches.len().saturating_sub(1));
+                        doc._reveal = true;
+                        self._note = format!("{n} replacements. Save to write changes.");
                     }
-                    Err(e) => self.note = e,
+                    Err(e) => self._note = e,
                 }
             }
         } else if run {
@@ -406,8 +413,8 @@ impl Editor {
     }
 
     fn result_list(&mut self, ui: &mut Ui) {
-        let Some(results) = &mut self.results else {
-            if self.pending.is_none() {
+        let Some(results) = &mut self._results else {
+            if self._pending.is_none() {
                 ui.label("Search UTF-8 text files up to 4 MiB in this folder and its subfolders.");
                 ui.weak("Links, source control metadata, node_modules and target directories are skipped.");
             }
@@ -426,7 +433,7 @@ impl Editor {
             );
         }
         let mut open = None;
-        let root = self.root.as_ref().unwrap();
+        let root = self._root.as_ref().unwrap();
         ScrollArea::vertical().show(ui, |ui| {
             for (index, file) in results.files.iter_mut().enumerate() {
                 ui.separator();
@@ -487,7 +494,7 @@ impl Editor {
         if let Some((i, n)) = open {
             let path = results.files[i].path.clone();
             if let Err(e) = self.open_document(&path, n) {
-                self.note = e.to_string();
+                self._note = e.to_string();
             }
         }
     }
@@ -495,17 +502,17 @@ impl Editor {
     pub fn show(&mut self, ctx: &Context) -> bool {
         self.poll();
         let mut back = false;
-        let dirty = self.doc.as_ref().is_some_and(|d| d.text != d.original);
+        let dirty = self._doc.as_ref().is_some_and(|d| d._text != d._original);
         let closing = ctx.input(|i| i.viewport().close_requested());
-        if closing && (dirty || self.replacing) {
+        if closing && (dirty || self._replacing) {
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
-            self.discard = dirty;
+            self._discard = dirty;
         }
-        if !self.confirm && !self.discard && self.pending.is_none() {
+        if !self._confirm && !self._discard && self._pending.is_none() {
             if ctx
                 .input(|i| i.modifiers.command && (i.key_pressed(Key::F) || i.key_pressed(Key::H)))
             {
-                self.focus = true;
+                self._focus = true;
             }
             if ctx.input(|i| i.modifiers.command && i.key_pressed(Key::S)) {
                 self.save();
@@ -523,17 +530,17 @@ impl Editor {
                     .noninteractive
                     .bg_stroke
                     .color = BORDER;
-                if self.confirm || self.discard {
+                if self._confirm || self._discard {
                     ui.disable();
                 }
                 ui.horizontal(|ui| {
                     back |= ui
                         .add_enabled(
-                            !self.replacing,
+                            !self._replacing,
                             Button::new(format!("{}  Back", ic::ARROW_LEFT)),
                         )
                         .clicked();
-                    if self.doc.is_some()
+                    if self._doc.is_some()
                         && ui
                             .add(
                                 Button::new(
@@ -547,12 +554,12 @@ impl Editor {
                         self.save();
                     }
                     let path = self
-                        .doc
+                        ._doc
                         .as_ref()
-                        .map(|d| &d.path)
-                        .or(self.root.as_ref())
+                        .map(|d| &d._path)
+                        .or(self._root.as_ref())
                         .unwrap();
-                    let tag = if self.doc.is_none() {
+                    let tag = if self._doc.is_none() {
                         "Find in folder"
                     } else if dirty {
                         "Unsaved"
@@ -565,67 +572,69 @@ impl Editor {
                     );
                 });
                 ui.separator();
-                ui.add_enabled_ui(self.pending.is_none(), |ui| self.find_bar(ui));
-                if !self.note.is_empty() {
-                    ui.label(&self.note);
+                ui.add_enabled_ui(self._pending.is_none(), |ui| self.find_bar(ui));
+                if !self._note.is_empty() {
+                    ui.label(&self._note);
                 }
                 ui.separator();
-                if let Some(doc) = &mut self.doc {
+                if let Some(doc) = &mut self._doc {
                     if doc.body(ui) {
-                        self.note.clear();
-                        if let Err(e) = doc.find(&self.query) {
-                            self.note = e;
+                        self._note.clear();
+                        if let Err(e) = doc.find(&self._query) {
+                            self._note = e;
                         }
                     }
                 } else {
                     self.result_list(ui);
                 }
             });
-        if back && self.doc.as_ref().is_some_and(|d| d.text != d.original) {
-            self.discard = true;
+        if back && self._doc.as_ref().is_some_and(|d| d._text != d._original) {
+            self._discard = true;
             back = false;
         }
-        if self.confirm || self.discard {
+        if self._confirm || self._discard {
             let mut accept = false;
             let mut cancel = false;
             let modal = Modal::new(Id::new("editor-confirm")).show(ctx, |ui| {
                 ui.set_width(380.);
-                if self.discard {
+                if self._discard {
                     ui.heading("Discard unsaved edits?");
                     ui.label("Go back without saving this file?");
                 } else {
-                    let files = &self.results.as_ref().unwrap().files;
+                    let files = &self._results.as_ref().unwrap().files;
                     let selected = files.iter().filter(|f| f.included);
                     let hits: usize = selected.clone().map(|f| f.matches.len()).sum();
                     ui.heading(format!("Replace {hits} matches in {} files?", selected.count()));
-                    ui.label(format!("Find “{}” and replace with “{}”.", self.query.find, self.replace));
+                    ui.label(format!("Find “{}” and replace with “{}”.", self._query.find, self._replace));
                     ui.label("This writes to disk immediately. Files changed since the search will be skipped.");
                 }
                 ui.horizontal(|ui| {
                     cancel = ui.button("Cancel").clicked();
-                    let action = if self.discard { "Discard" } else { "Replace files" };
+                    let action = if self._discard { "Discard" } else { "Replace files" };
                     accept = ui.button(action).clicked();
                 });
             });
             if accept {
-                if self.discard {
+                if self._discard {
                     back = true;
                 } else {
                     self.run_replace(ctx);
                 }
             }
             if accept || cancel || modal.should_close() {
-                self.confirm = false;
-                self.discard = false;
+                self._confirm = false;
+                self._discard = false;
             }
         }
-        if back && self.doc.is_some() && self.in_folder_search() {
+        if back && self._doc.is_some() && self.in_folder_search() {
             self.clear_document();
             return false;
         }
         if back {
-            self.cancel.store(true, Ordering::Relaxed);
+            self._cancel.store(true, Ordering::Relaxed);
         }
         back
     }
 }
+
+//-------------------------------------------------------------------------------------------------

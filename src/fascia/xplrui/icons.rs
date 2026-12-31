@@ -1,4 +1,7 @@
+// icons.rs -------------------------------------------------------------------------------------------------------
 use super::*;
+
+// File type icon themes, badges and persistence.
 
 /// The saved file icon style used by the tree, listing and picker.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -264,3 +267,5 @@ mod tests {
         }
     }
 }
+
+//-------------------------------------------------------------------------------------------------

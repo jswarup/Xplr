@@ -1,14 +1,17 @@
+// toolbar.rs -----------------------------------------------------------------------------------------------------
 use super::*;
+
+// Toolbar commands, context menus and view options.
 
 impl Explorer {
     pub fn toolbar(&mut self, ui: &mut Ui, r: Rect) {
         let ctx = ui.ctx().clone();
-        let n = self.browser.selected.len();
+        let n = self.browser.selected_count();
         let pc = self.browser.is_pc();
         let text_file = n == 1
             && !self
                 .browser
-                .entry(*self.browser.selected.first().unwrap())
+                .entry(self.browser.first_selected().unwrap())
                 .folder;
         let mut x = r.left() + 18.;
         let y = r.center().y;
@@ -140,7 +143,7 @@ impl Explorer {
                     continue;
                 }
                 if ui
-                    .selectable_label(self.browser.sort == sort, name)
+                    .selectable_label(self.browser.sort() == sort, name)
                     .clicked()
                 {
                     self.browser.sort_by(sort);
@@ -151,13 +154,13 @@ impl Explorer {
             for desc in [false, true] {
                 if ui
                     .selectable_label(
-                        self.browser.descending == desc,
+                        self.browser.descending() == desc,
                         if desc { "Descending" } else { "Ascending" },
                     )
                     .clicked()
                 {
-                    if self.browser.descending != desc {
-                        self.browser.sort_by(self.browser.sort);
+                    if self.browser.descending() != desc {
+                        self.browser.sort_by(self.browser.sort());
                     }
                     ui.close();
                 }
@@ -181,7 +184,7 @@ impl Explorer {
                 self.grid == grid,
             ) {
                 self.grid = grid;
-                self.browser.reveal = self.browser.cursor.or(Some(0));
+                self.browser.reveal_cursor_or_start();
             }
         }
         let info = area(right - 32., y - 16., 32., 32.);
@@ -192,7 +195,7 @@ impl Explorer {
         Popup::menu(&response).show(|ui| {
             ui.set_max_width(360.);
             if n == 1 {
-                let entry = self.browser.entry(*self.browser.selected.first().unwrap());
+                let entry = self.browser.entry(self.browser.first_selected().unwrap());
                 ui.strong(&entry.name);
                 ui.label(&entry.kind);
                 if let Some(size) = entry.size {
@@ -204,10 +207,10 @@ impl Explorer {
                 ui.strong(if self.browser.is_pc() {
                     "This PC".to_string()
                 } else {
-                    self.browser.folder.display().to_string()
+                    self.browser.folder().display().to_string()
                 });
                 ui.label(count(if n == 0 {
-                    self.browser.visible.len()
+                    self.browser.visible_len()
                 } else {
                     n
                 }));
@@ -218,7 +221,7 @@ impl Explorer {
 
     pub fn menu(&mut self, ui: &mut Ui, index: usize) {
         let ctx = ui.ctx().clone();
-        let single = self.browser.selected.len() == 1;
+        let single = self.browser.selected_count() == 1;
         let folder = self.browser.entry(index).folder;
         ui.set_min_width(176.);
         let command = |ui: &mut Ui, glyph: &str, name: &str| {
@@ -269,3 +272,5 @@ impl Explorer {
         }
     }
 }
+
+//-------------------------------------------------------------------------------------------------

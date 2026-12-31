@@ -1,3 +1,4 @@
+// tree.rs --------------------------------------------------------------------------------------------------------
 use crate::{browser::Browser, files, platform};
 use eframe::egui::Context;
 use std::{
@@ -6,6 +7,8 @@ use std::{
     sync::mpsc::{self, Receiver, TryRecvError},
     thread,
 };
+
+// Lazy sidebar folder tree state and background directory expansion.
 
 type Children = Vec<(PathBuf, bool)>;
 
@@ -21,6 +24,7 @@ fn active_child(children: &[(PathBuf, bool)], next: &Path) -> Option<usize> {
     exact
 }
 
+/// Background load state for one expanded folder branch.
 enum Branch {
     Reading(Receiver<Result<Children, String>>),
     Ready(Children),
@@ -40,6 +44,7 @@ fn distinct_folder_names_prefer_the_exact_match() {
     );
 }
 
+/// Display entry rendered inside the sidebar folder tree.
 #[derive(Clone, Debug)]
 pub enum Node {
     Folder(PathBuf),
@@ -47,80 +52,90 @@ pub enum Node {
     Note(String),
 }
 
+/// Flattened tree node paired with its indentation depth.
 #[derive(Clone, Debug)]
 pub struct Row {
     pub node: Node,
     pub depth: usize,
 }
 
+/// Owns expanded folders, cached child reads and the flattened visible tree rows.
 #[derive(Default)]
 pub struct FolderTree {
-    expanded: HashSet<PathBuf>,
-    branches: HashMap<PathBuf, Branch>,
-    active_file: Option<PathBuf>,
-    hidden: bool,
-    dirty: bool,
-    focus_current: bool,
-    pub rows: Vec<Row>,
-    pub reveal: Option<usize>,
+    _expanded: HashSet<PathBuf>,
+    _branches: HashMap<PathBuf, Branch>,
+    _active_file: Option<PathBuf>,
+    _hidden: bool,
+    _dirty: bool,
+    _focus_current: bool,
+    _rows: Vec<Row>,
+    _reveal: Option<usize>,
 }
 
 impl FolderTree {
+    pub fn rows(&self) -> &[Row] {
+        &self._rows
+    }
+
+    pub fn take_reveal(&mut self) -> Option<usize> {
+        self._reveal.take()
+    }
+
     #[cfg(test)]
     pub fn loading(&self) -> bool {
-        self.branches
+        self._branches
             .values()
             .any(|b| matches!(b, Branch::Reading(_)))
     }
 
     pub fn expanded(&self, path: &Path) -> bool {
-        self.expanded.contains(path)
+        self._expanded.contains(path)
     }
 
     fn expand_to(&mut self, folder: &Path) {
-        self.expanded.insert(platform::root());
-        self.expanded.extend(folder.ancestors().map(PathBuf::from));
+        self._expanded.insert(platform::root());
+        self._expanded.extend(folder.ancestors().map(PathBuf::from));
     }
 
     pub fn loaded(&mut self, b: &Browser, refresh: bool) {
         if refresh {
-            self.branches.clear();
+            self._branches.clear();
         }
-        self.expand_to(&b.folder);
-        let mut dirs: Vec<_> = b.entries.iter().filter(|e| e.folder).collect();
+        self.expand_to(b.folder());
+        let mut dirs: Vec<_> = b.entries().iter().filter(|e| e.folder).collect();
         dirs.sort_by_key(|e| &e.key);
         let children = dirs
             .into_iter()
             .map(|e| (e.path.clone(), e.hidden))
             .collect();
-        self.branches
-            .insert(b.folder.clone(), Branch::Ready(children));
-        self.focus_current = true;
-        self.dirty = true;
+        self._branches
+            .insert(b.folder().to_path_buf(), Branch::Ready(children));
+        self._focus_current = true;
+        self._dirty = true;
     }
 
     pub fn toggle(&mut self, path: &Path) {
-        if !self.expanded.remove(path) {
-            self.expanded.insert(path.into());
-            if matches!(self.branches.get(path), Some(Branch::Error(_))) {
-                self.branches.remove(path);
+        if !self._expanded.remove(path) {
+            self._expanded.insert(path.into());
+            if matches!(self._branches.get(path), Some(Branch::Error(_))) {
+                self._branches.remove(path);
             }
         }
-        self.dirty = true;
+        self._dirty = true;
     }
 
     pub fn sync(&mut self, ctx: &Context, b: &Browser, view: Option<&Path>) {
-        let switched = self.active_file.as_deref() != view;
-        if switched || self.hidden != b.show_hidden {
-            self.active_file = view.map(PathBuf::from);
-            self.hidden = b.show_hidden;
+        let switched = self._active_file.as_deref() != view;
+        if switched || self._hidden != b.show_hidden() {
+            self._active_file = view.map(PathBuf::from);
+            self._hidden = b.show_hidden();
             if view.is_some() {
-                self.expand_to(&b.folder);
+                self.expand_to(b.folder());
             }
-            self.focus_current = true;
-            self.dirty = true;
+            self._focus_current = true;
+            self._dirty = true;
         }
-        for (path, branch) in &mut self.branches {
+        for (path, branch) in &mut self._branches {
             if let Branch::Reading(rx) = branch {
                 *branch = match rx.try_recv() {
                     Ok(Ok(dirs)) => Branch::Ready(dirs),
@@ -130,25 +145,25 @@ impl FolderTree {
                         Branch::Error("Could not load folder".into())
                     }
                 };
-                if b.folder.starts_with(path) {
-                    self.focus_current = true;
+                if b.folder().starts_with(path) {
+                    self._focus_current = true;
                 }
-                self.dirty = true;
+                self._dirty = true;
             }
         }
-        if !self.dirty {
+        if !self._dirty {
             return;
         }
-        self.dirty = false;
-        self.rows.clear();
-        self.reveal = None;
+        self._dirty = false;
+        self._rows.clear();
+        self._reveal = None;
         let mut stack = vec![(platform::root(), 0)];
         while let Some((path, depth)) = stack.pop() {
-            let current = path == b.folder;
-            if current && self.focus_current {
-                self.reveal = Some(self.rows.len());
+            let current = path == b.folder();
+            if current && self._focus_current {
+                self._reveal = Some(self._rows.len());
             }
-            self.rows.push(Row {
+            self._rows.push(Row {
                 node: Node::Folder(path.clone()),
                 depth,
             });
@@ -160,26 +175,26 @@ impl FolderTree {
             if current && view.is_some() {
                 // The filename filter belongs to the folder listing, not the file switcher.
                 let mut files: Vec<_> = b
-                    .entries
+                    .entries()
                     .iter()
                     .enumerate()
                     .filter(|(_, e)| {
-                        !e.folder && (!e.hidden || b.show_hidden || view == Some(&e.path))
+                        !e.folder && (!e.hidden || b.show_hidden() || view == Some(&e.path))
                     })
                     .collect();
                 files.sort_by_key(|(_, e)| &e.key);
                 for (index, entry) in files {
-                    if self.focus_current && Some(entry.path.as_path()) == view {
-                        self.reveal = Some(self.rows.len());
+                    if self._focus_current && Some(entry.path.as_path()) == view {
+                        self._reveal = Some(self._rows.len());
                     }
-                    self.rows.push(Row {
+                    self._rows.push(Row {
                         node: Node::File(index),
                         depth,
                     });
                 }
             }
 
-            let branch = self.branches.entry(path.clone()).or_insert_with(|| {
+            let branch = self._branches.entry(path.clone()).or_insert_with(|| {
                 let (tx, rx) = mpsc::channel();
                 let folder = path.clone();
                 let ctx = ctx.clone();
@@ -190,7 +205,7 @@ impl FolderTree {
                 Branch::Reading(rx)
             });
             // Show the active path immediately, even through hidden or unreadable ancestors.
-            let next = b.folder.ancestors().find(|p| {
+            let next = b.folder().ancestors().find(|p| {
                 p.parent() == Some(path.as_path())
                     || (platform::is_pc(&path) && p.parent().is_none() && !platform::is_pc(p))
             });
@@ -204,16 +219,16 @@ impl FolderTree {
                         {
                             // Keep the same keys as expand_to and the browser's entries.
                             stack.push((path.to_owned(), depth));
-                        } else if !*hidden || b.show_hidden {
+                        } else if !*hidden || b.show_hidden() {
                             stack.push((child.clone(), depth));
                         }
                     }
                 }
-                Branch::Reading(_) if next.is_none() => self.rows.push(Row {
+                Branch::Reading(_) if next.is_none() => self._rows.push(Row {
                     node: Node::Note("Loading…".into()),
                     depth,
                 }),
-                Branch::Error(e) => self.rows.push(Row {
+                Branch::Error(e) => self._rows.push(Row {
                     node: Node::Note(e.clone()),
                     depth,
                 }),
@@ -223,6 +238,8 @@ impl FolderTree {
                 stack.push((child.to_owned(), depth));
             }
         }
-        self.focus_current = false;
+        self._focus_current = false;
     }
 }
+
+//-------------------------------------------------------------------------------------------------

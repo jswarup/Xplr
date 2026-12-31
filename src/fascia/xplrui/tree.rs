@@ -1,5 +1,8 @@
+// tree.rs --------------------------------------------------------------------------------------------------------
 use super::*;
 use crate::{platform, tree::Node};
+
+// Sidebar folder and sibling file tree rendering.
 
 impl Explorer {
     pub(super) fn navigation_tree(&mut self, ui: &mut Ui, r: Rect) {
@@ -13,7 +16,7 @@ impl Explorer {
         } else {
             0
         };
-        let total = shortcuts + self.tree.rows.len();
+        let total = shortcuts + self.tree.rows().len();
         let mut scroll = ScrollArea::vertical()
             .id_salt("tree")
             .scroll_source(scroll_area::ScrollSource {
@@ -21,7 +24,7 @@ impl Explorer {
                 ..Default::default()
             })
             .auto_shrink([false, false]);
-        if let Some(i) = self.tree.reveal.take() {
+        if let Some(i) = self.tree.take_reveal() {
             let offset = scroll_area::State::load(ui.ctx(), tree.make_persistent_id("tree"))
                 .unwrap_or_default()
                 .offset
@@ -64,7 +67,7 @@ impl Explorer {
                     }
                     continue;
                 }
-                let node = &self.tree.rows[i - shortcuts];
+                let node = &self.tree.rows()[i - shortcuts];
                 let indent = (node.depth as f32 * 15.).min((row.width() - 132.).max(0.));
                 let left = row.left() + 9. + indent;
                 let y = row.center().y;
@@ -78,7 +81,7 @@ impl Explorer {
                 match &node.node {
                     Node::Folder(path) => {
                         let expanded = self.tree.expanded(path);
-                        let current = path == &self.browser.folder;
+                        let current = path == self.browser.folder();
                         let pc = platform::is_pc(path);
                         let root = path.parent().is_none();
                         let name = if pc {
@@ -149,7 +152,7 @@ impl Explorer {
                         }
                     }
                     Node::File(index) => {
-                        let file = &self.browser.entries[*index];
+                        let file = &self.browser.entries()[*index];
                         let selected = active.as_ref() == Some(&file.path);
                         let res = ui
                             .interact(
@@ -203,3 +206,5 @@ impl Explorer {
         }
     }
 }
+
+//-------------------------------------------------------------------------------------------------

@@ -1,3 +1,4 @@
+// tests.rs -------------------------------------------------------------------------------------------------------
 use crate::{
     app::Explorer,
     browser::{Browser, Sort, Travel},
@@ -15,6 +16,8 @@ use std::{
     time::{Duration, Instant},
 };
 use tempfile::tempdir;
+
+// Desktop regression tests covering browsing, editing, search, preview and UI flows.
 
 #[test]
 fn create_rename_move_and_collision() {
@@ -84,25 +87,25 @@ fn history_filter_multi_selection_and_sort() {
     }
     let mut browser = Browser::new(root.into());
     browser.loaded(root.into(), Travel::Refresh, files::list(root).unwrap());
-    assert_eq!(browser.visible.len(), 3);
+    assert_eq!(browser.visible_len(), 3);
     assert!(browser.entry(0).folder);
     browser.select(1, false, false);
     browser.step(1, true);
-    assert_eq!(browser.selected.len(), 2);
+    assert_eq!(browser.selected_count(), 2);
     browser.sort_by(Sort::Size);
     assert_eq!(browser.entry(1).name, "a.txt");
-    assert_eq!(browser.selected.len(), 2);
-    browser.query = "b.TXT".into();
+    assert_eq!(browser.selected_count(), 2);
+    browser.set_query("b.TXT");
     browser.filter();
-    assert_eq!(browser.visible.len(), 1);
-    assert!(browser.selected.is_empty());
+    assert_eq!(browser.visible_len(), 1);
+    assert!(!browser.has_selection());
     browser.loaded(root.join("sub"), Travel::Visit, vec![]);
     browser.loaded(root.into(), Travel::Back, files::list(root).unwrap());
-    assert_eq!(browser.forward, vec![root.join("sub")]);
-    assert!(browser.query.is_empty());
-    browser.show_hidden = true;
+    assert_eq!(browser.forward(), &[root.join("sub")]);
+    assert!(browser.query().is_empty());
+    browser.set_show_hidden(true);
     browser.filter();
-    assert_eq!(browser.visible.len(), 4);
+    assert_eq!(browser.visible_len(), 4);
 }
 
 #[test]
@@ -486,7 +489,7 @@ fn arrows_select_and_space_previews_in_list_and_grid() {
             assert!(app.viewing().is_none());
         }
         frame(&mut app, &ctx, vec![key(previous, Modifiers::SHIFT)]);
-        assert_eq!(app.browser.selected.len(), 2);
+        assert_eq!(app.browser.selected_count(), 2);
         tap(&mut app, &ctx, Key::Space);
         assert!(app.viewing().is_none());
         frame(&mut app, &ctx, vec![key(previous, Modifiers::NONE)]);
@@ -563,7 +566,7 @@ fn typed_folder_case_does_not_duplicate_tree_branches() {
     app.view_selected();
     tree_labels(&mut app, &ctx);
     for parent in [root, typed.parent().unwrap()] {
-        let children = app.tree.rows.iter().filter(|row| {
+        let children = app.tree.rows().iter().filter(|row| {
             matches!(&row.node, crate::tree::Node::Folder(path) if path.parent() == Some(parent))
         });
         assert_eq!(children.count(), 1);
@@ -623,8 +626,8 @@ fn failed_navigation_does_not_change_history() {
     app.visit(&ctx, dir.path().join("missing"));
     ready(&mut app);
     assert!(app.error.is_some());
-    assert_eq!(app.browser.folder, dir.path());
-    assert!(app.browser.back.is_empty());
+    assert_eq!(app.browser.folder(), dir.path());
+    assert!(app.browser.back().is_empty());
 }
 
 #[test]
@@ -633,7 +636,7 @@ fn gui_click_keyboard_editor_and_grid() {
     fs::write(dir.path().join("notes.txt"), "one two").unwrap();
     let (ctx, mut app) = make_app(dir.path());
     click(&mut app, &ctx, pos2(318., 180.));
-    assert_eq!(app.browser.selected.len(), 1);
+    assert_eq!(app.browser.selected_count(), 1);
     frame(
         &mut app,
         &ctx,
@@ -724,10 +727,10 @@ fn tree_pos(app: &mut Explorer, ctx: &Context, name: &str) -> Pos2 {
 
 fn tree_files(app: &Explorer) -> Vec<&str> {
     app.tree
-        .rows
+        .rows()
         .iter()
         .filter_map(|r| match r.node {
-            crate::tree::Node::File(i) => Some(app.browser.entries[i].name.as_str()),
+            crate::tree::Node::File(i) => Some(app.browser.entries()[i].name.as_str()),
             _ => None,
         })
         .collect()
@@ -752,7 +755,7 @@ fn root_and_optional_shortcuts() {
     if cfg!(windows) {
         assert!(
             app.browser
-                .entries
+                .entries()
                 .iter()
                 .all(|e| e.folder && e.path.parent().is_none() && !e.kind.is_empty())
         );
@@ -772,10 +775,10 @@ fn tree_expands_independently_and_folder_click_navigates() {
     click(&mut app, &ctx, folder - vec2(44., 0.));
     tree_labels(&mut app, &ctx);
     assert!(app.tree.expanded(&root.join("nested")));
-    assert_eq!(app.browser.folder, root);
+    assert_eq!(app.browser.folder(), root);
     assert!(
         app.tree
-            .rows
+            .rows()
             .iter()
             .any(|r| matches!(&r.node,crate::tree::Node::Folder(p) if p.ends_with("deeper")))
     );
@@ -783,8 +786,8 @@ fn tree_expands_independently_and_folder_click_navigates() {
     let folder = tree_pos(&mut app, &ctx, "nested");
     click(&mut app, &ctx, folder);
     tree_labels(&mut app, &ctx);
-    assert_eq!(app.browser.folder, root.join("nested"));
-    assert!(app.browser.entries.iter().any(|e| e.name == "child.txt"));
+    assert_eq!(app.browser.folder(), root.join("nested"));
+    assert!(app.browser.entries().iter().any(|e| e.name == "child.txt"));
     assert!(tree_files(&app).is_empty());
 }
 
@@ -799,7 +802,7 @@ fn preview_shows_all_siblings_only_while_viewing() {
     for classic in [false, true] {
         let (ctx, mut app) = make_app(root);
         app.classic = classic;
-        app.browser.query = "alpha".into();
+        app.browser.set_query("alpha");
         app.browser.filter();
         tree_labels(&mut app, &ctx);
         assert!(tree_files(&app).is_empty());
@@ -807,7 +810,7 @@ fn preview_shows_all_siblings_only_while_viewing() {
         tree_labels(&mut app, &ctx);
         assert!(app.editor.is_some());
         assert_eq!(tree_files(&app), ["alpha.txt", "beta.txt"]);
-        app.browser.show_hidden = true;
+        app.browser.set_show_hidden(true);
         tree_labels(&mut app, &ctx);
         assert_eq!(tree_files(&app), [".hidden", "alpha.txt", "beta.txt"]);
         let beta = tree_pos(&mut app, &ctx, "beta.txt");
@@ -816,7 +819,7 @@ fn preview_shows_all_siblings_only_while_viewing() {
         frame(&mut app, &ctx, vec![key(Key::Escape, Modifiers::NONE)]);
         tree_labels(&mut app, &ctx);
         assert!(tree_files(&app).is_empty());
-        assert_eq!(app.browser.query, "alpha");
+        assert_eq!(app.browser.query(), "alpha");
     }
 }
 
@@ -922,3 +925,5 @@ fn png_export_uses_full_resolution_preview_after_external_change() {
     assert_eq!(copy.get_pixel(47, 0), original.get_pixel(0, 0));
     assert_eq!(image::image_dimensions(&file).unwrap(), (25, 25));
 }
+
+//-------------------------------------------------------------------------------------------------

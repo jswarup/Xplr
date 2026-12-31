@@ -1,8 +1,11 @@
+// platform.rs ----------------------------------------------------------------------------------------------------
 use std::{
     fs, io,
     path::{Path, PathBuf},
     process::Command,
 };
+
+// OS-specific roots, opening, drives, saved preferences and file manager integration.
 
 // Real locations are absolute. Only the Windows drive overview has no filesystem path.
 pub fn root() -> PathBuf {
@@ -148,3 +151,5 @@ pub fn icon_theme() -> String {
 pub fn save_icon_theme(id: &str) -> io::Result<()> {
     save_preference("file-icon-theme", id)
 }
+
+//-------------------------------------------------------------------------------------------------

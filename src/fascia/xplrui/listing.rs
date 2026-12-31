@@ -1,4 +1,7 @@
+// listing.rs -----------------------------------------------------------------------------------------------------
 use super::*;
+
+// Folder listing table and grid views.
 
 fn columns(r: Rect, pc: bool) -> Vec<(Rect, Sort, &'static str)> {
     if pc {
@@ -43,7 +46,7 @@ impl Explorer {
             if !m.command && !m.shift && !self.browser.entry(pos).folder {
                 self.view_selected();
             }
-        } else if res.secondary_clicked() && !self.browser.selected.contains(&pos) {
+        } else if res.secondary_clicked() && !self.browser.is_selected(pos) {
             self.browser.select(pos, false, false);
         }
         if res.double_clicked() && self.viewing().is_none() {
@@ -65,8 +68,8 @@ impl Explorer {
                 .rect_filled(header, 0, if classic { WHITE } else { PALE });
             line(ui, header.left_bottom(), header.right_bottom());
             for (col, field, title) in columns(header, self.browser.is_pc()) {
-                let sorted = field == self.browser.sort;
-                let arrow = if self.browser.descending {
+                let sorted = field == self.browser.sort();
+                let arrow = if self.browser.descending() {
                     ic::CARET_DOWN
                 } else {
                     ic::CARET_UP
@@ -92,7 +95,7 @@ impl Explorer {
             1
         };
         let cols = self.columns;
-        let total = self.browser.visible.len();
+        let total = self.browser.visible_len();
         let height = match (self.grid, classic) {
             (true, _) => 120.,
             (_, true) => 30.,
@@ -128,7 +131,8 @@ impl Explorer {
                 ui.close();
             }
             if ui.button("Open in terminal").clicked() {
-                self.terminal(&self.browser.folder.clone());
+                let folder = self.browser.folder().to_path_buf();
+                self.terminal(&folder);
                 ui.close();
             }
             if ui.button("Refresh").clicked() {
@@ -138,7 +142,7 @@ impl Explorer {
         });
         if total == 0 {
             if !self.busy() && self.error.is_none() {
-                let empty = self.browser.query.is_empty();
+                let empty = self.browser.query().is_empty();
                 let at = r.center() - vec2(0., 24.);
                 centered(
                     ui,
@@ -173,7 +177,7 @@ impl Explorer {
             })
             .id_salt(id)
             .auto_shrink([false, false]);
-        if let Some(pos) = self.browser.reveal.take() {
+        if let Some(pos) = self.browser.take_reveal() {
             let y = (pos / cols) as f32 * height;
             let state =
                 scroll_area::State::load(&ctx, list.make_persistent_id(id)).unwrap_or_default();
@@ -199,7 +203,7 @@ impl Explorer {
                     let res =
                         ui.interact(rect, ui.make_persistent_id(("entry", pos)), Sense::click());
                     self.file_click(ui, &res, pos);
-                    if res.hovered() || self.browser.selected.contains(&pos) {
+                    if res.hovered() || self.browser.is_selected(pos) {
                         ui.painter().rect_filled(
                             if classic {
                                 rect
@@ -207,7 +211,7 @@ impl Explorer {
                                 rect.shrink2(vec2(8., 1.))
                             },
                             if classic { 0 } else { 6 },
-                            if self.browser.selected.contains(&pos) {
+                            if self.browser.is_selected(pos) {
                                 ACTIVE
                             } else {
                                 PALE
@@ -266,3 +270,5 @@ impl Explorer {
         });
     }
 }
+
+//-------------------------------------------------------------------------------------------------

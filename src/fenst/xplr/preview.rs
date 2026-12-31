@@ -1,3 +1,4 @@
+// preview.rs -----------------------------------------------------------------------------------------------------
 use crate::files::Entry;
 use eframe::egui::{self, ColorImage, TextureHandle, Ui};
 use image::{DynamicImage, ImageDecoder, ImageReader, Limits};
@@ -10,6 +11,8 @@ use std::{
     thread,
 };
 
+// Image preview loading, rotation, scaling and PNG export state.
+
 pub fn supported(entry: &Entry) -> bool {
     !entry.folder
         && !entry.link
@@ -19,6 +22,7 @@ pub fn supported(entry: &Entry) -> bool {
         )
 }
 
+/// Decoded preview image, dimensions and shared full-resolution source for PNG export.
 pub struct Decoded {
     pub pixels: ColorImage,
     pub dimensions: (u32, u32),
@@ -86,68 +90,77 @@ pub fn save_copy(path: &Path, source: &DynamicImage, turns: u8) -> Result<PathBu
     Ok(result)
 }
 
+/// Owns image preview loading, displayed texture, rotation state and export channel.
 #[derive(Default)]
 pub struct Preview {
-    path: PathBuf,
-    loading: Option<Receiver<Result<Decoded, String>>>,
+    _path: PathBuf,
+    _loading: Option<Receiver<Result<Decoded, String>>>,
     // Keep the displayed texture and its full-resolution export source together.
-    loaded: Option<(TextureHandle, Arc<DynamicImage>)>,
-    caption: String,
-    pub expanded: bool,
-    turns: u8,
-    saving: Option<Receiver<Result<PathBuf, String>>>,
-    pub saved_copy: bool,
-    message: String,
+    _loaded: Option<(TextureHandle, Arc<DynamicImage>)>,
+    _caption: String,
+    _expanded: bool,
+    _turns: u8,
+    _saving: Option<Receiver<Result<PathBuf, String>>>,
+    _saved_copy: bool,
+    _message: String,
 }
 
 impl Preview {
+    pub fn expanded(&self) -> bool {
+        self._expanded
+    }
+
+    pub fn take_saved_copy(&mut self) -> bool {
+        std::mem::take(&mut self._saved_copy)
+    }
+
     pub fn saving(&self) -> bool {
-        self.saving.is_some()
+        self._saving.is_some()
     }
 
     pub fn invalidate(&mut self) {
-        self.path.clear();
-        self.loaded = None;
-        self.loading = None;
-        self.message.clear();
-        self.expanded = false;
+        self._path.clear();
+        self._loaded = None;
+        self._loading = None;
+        self._message.clear();
+        self._expanded = false;
     }
 
     pub fn report_error(&mut self, message: String) {
-        self.message = message;
+        self._message = message;
     }
 
     pub fn show(&mut self, ui: &mut Ui, path: &Path) {
         // Finish the previous decode before starting another sibling preview.
-        if let Some(rx) = &self.loading {
+        if let Some(rx) = &self._loading {
             match rx.try_recv() {
                 Err(TryRecvError::Empty) => {
                     ui.spinner();
                     return;
                 }
                 Ok(Ok(decoded)) => {
-                    if path == self.path {
-                        self.caption =
+                    if path == self._path {
+                        self._caption =
                             format!("{} × {} px", decoded.dimensions.0, decoded.dimensions.1);
                         let texture =
                             ui.ctx()
                                 .load_texture("preview", decoded.pixels, Default::default());
-                        self.loaded = Some((texture, decoded.source));
+                        self._loaded = Some((texture, decoded.source));
                     }
                 }
-                Ok(Err(err)) => self.caption = format!("Preview unavailable. {err}"),
-                Err(_) => self.caption = "Preview interrupted.".into(),
+                Ok(Err(err)) => self._caption = format!("Preview unavailable. {err}"),
+                Err(_) => self._caption = "Preview interrupted.".into(),
             }
-            self.loading = None;
+            self._loading = None;
         }
-        if path != self.path {
-            self.path = path.into();
-            self.turns = 0;
-            self.message.clear();
-            self.loaded = None;
-            self.expanded = false;
+        if path != self._path {
+            self._path = path.into();
+            self._turns = 0;
+            self._message.clear();
+            self._loaded = None;
+            self._expanded = false;
             let (tx, rx) = mpsc::channel();
-            self.loading = Some(rx);
+            self._loading = Some(rx);
             let path = path.to_owned();
             let ctx = ui.ctx().clone();
             thread::spawn(move || {
@@ -157,33 +170,33 @@ impl Preview {
             ui.spinner();
             return;
         }
-        let Some((tex, source)) = &self.loaded else {
-            ui.label(&self.caption);
-            if !self.message.is_empty() {
-                ui.label(&self.message);
+        let Some((tex, source)) = &self._loaded else {
+            ui.label(&self._caption);
+            if !self._message.is_empty() {
+                ui.label(&self._message);
             }
             return;
         };
-        if let Some(rx) = &self.saving {
+        if let Some(rx) = &self._saving {
             match rx.try_recv() {
                 Err(TryRecvError::Empty) => {}
                 result => {
-                    self.message = match result {
+                    self._message = match result {
                         Ok(Ok(path)) => {
-                            self.saved_copy = true;
+                            self._saved_copy = true;
                             format!("Saved {}", path.display())
                         }
                         Ok(Err(err)) => format!("Cannot save copy. {err}"),
                         Err(_) => "Saving was interrupted.".into(),
                     };
-                    self.saving = None;
+                    self._saving = None;
                 }
             }
         }
         ui.horizontal_wrapped(|ui| {
-            ui.weak(&self.caption);
+            ui.weak(&self._caption);
             ui.separator();
-            if self.saving.is_some() {
+            if self._saving.is_some() {
                 ui.disable();
             }
             if ui
@@ -193,7 +206,7 @@ impl Preview {
                 ))
                 .clicked()
             {
-                self.turns = (self.turns + 3) % 4;
+                self._turns = (self._turns + 3) % 4;
             }
             if ui
                 .button(format!(
@@ -202,15 +215,15 @@ impl Preview {
                 ))
                 .clicked()
             {
-                self.turns = (self.turns + 1) % 4;
+                self._turns = (self._turns + 1) % 4;
             }
             if ui.button("Save PNG copy").clicked() {
                 let (tx, rx) = mpsc::channel();
-                self.saving = Some(rx);
-                self.message = "Saving…".into();
+                self._saving = Some(rx);
+                self._message = "Saving…".into();
                 let file = path.to_path_buf();
                 let source = Arc::clone(source);
-                let turns = self.turns;
+                let turns = self._turns;
                 let ctx = ui.ctx().clone();
                 thread::spawn(move || {
                     let _ = tx.send(save_copy(&file, &source, turns));
@@ -218,11 +231,11 @@ impl Preview {
                 });
             }
         });
-        if !self.message.is_empty() {
-            ui.label(&self.message);
+        if !self._message.is_empty() {
+            ui.label(&self._message);
         }
         ui.add_space(10.);
-        let turns = self.turns;
+        let turns = self._turns;
         let paint = |ui: &mut Ui, size: egui::Vec2| {
             let (rect, res) = ui.allocate_exact_size(size, egui::Sense::click());
             ui.painter().rect_filled(rect, 8, crate::ui::style::PALE);
@@ -243,15 +256,17 @@ impl Preview {
             res.on_hover_cursor(egui::CursorIcon::ZoomIn).clicked()
         };
         if paint(ui, ui.available_size()) {
-            self.expanded = true;
+            self._expanded = true;
         }
-        if self.expanded {
+        if self._expanded {
             let modal = egui::Modal::new(egui::Id::new("image")).show(ui.ctx(), |ui| {
                 paint(ui, ui.ctx().content_rect().size() * 0.9)
             });
             if modal.inner || modal.should_close() {
-                self.expanded = false;
+                self._expanded = false;
             }
         }
     }
 }
+
+//-------------------------------------------------------------------------------------------------

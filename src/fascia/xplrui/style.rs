@@ -1,4 +1,7 @@
+// style.rs -------------------------------------------------------------------------------------------------------
 use super::*;
+
+// Colors, typography, shared controls and window icon rendering.
 
 pub const BLUE: Color32 = Color32::from_rgb(38, 96, 219);
 pub const INK: Color32 = Color32::from_rgb(26, 39, 62);
@@ -176,3 +179,5 @@ pub fn folder_icon(ui: &Ui, at: Pos2, size: f32, brand: bool) {
         paint(0.16, 0.42, 0.38, 0.07, 0.03, WHITE);
     }
 }
+
+//-------------------------------------------------------------------------------------------------

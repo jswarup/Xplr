@@ -1,3 +1,4 @@
+// search.rs ------------------------------------------------------------------------------------------------------
 use crate::pedestel::flux::replacement;
 use regex::{Regex, RegexBuilder};
 use std::{
@@ -10,6 +11,8 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
 };
+
+// Single-file and folder-wide regex search and replacement built on Flux templates.
 
 const FILE_LIMIT: usize = 4 * 1024 * 1024;
 const REPLACEMENT_TOO_LARGE: &str = "Replacement exceeds 4 MiB.";
@@ -54,6 +57,7 @@ pub fn save(path: &Path, original: &str, next: &str) -> io::Result<()> {
     Ok(())
 }
 
+/// Search pattern and matching options shared by editor and folder search.
 #[derive(Default, Clone, PartialEq)]
 pub struct Query {
     pub find: String,
@@ -91,7 +95,8 @@ impl Query {
         only: Option<usize>,
     ) -> Result<String, String> {
         let re = self.compile()?;
-        let template = replacement::Template::new(replacement, self.regex, re.captures_len());
+        let groups = u32::try_from(re.captures_len()).unwrap_or(u32::MAX);
+        let template = replacement::Template::New(replacement, self.regex, groups);
         let mut output = String::new();
         let mut end = 0;
         for (i, groups) in re.captures_iter(text).enumerate() {
@@ -101,7 +106,7 @@ impl Query {
             let m = groups.get(0).unwrap();
             output.push_str(&text[end..m.start()]);
             template
-                .append(&mut output, &groups, preserve, FILE_LIMIT)
+                .Append(&mut output, &groups, preserve, FILE_LIMIT)
                 .map_err(|()| REPLACEMENT_TOO_LARGE)?;
             end = m.end();
             if only.is_some() {
@@ -116,6 +121,7 @@ impl Query {
     }
 }
 
+/// Snapshot of one file matched during a folder scan and whether it is included.
 pub struct FileMatch {
     pub path: PathBuf,
     pub original: String,
@@ -123,6 +129,7 @@ pub struct FileMatch {
     pub included: bool,
 }
 
+/// Aggregate results and limit flags returned by a folder scan.
 #[derive(Default)]
 pub struct Results {
     pub files: Vec<FileMatch>,
@@ -214,3 +221,5 @@ pub fn replace_files(result: Results, query: Query, replacement: String, preserv
     }
     note
 }
+
+//-------------------------------------------------------------------------------------------------
