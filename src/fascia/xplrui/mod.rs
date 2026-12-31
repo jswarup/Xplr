@@ -1,0 +1,281 @@
+mod icons;
+mod listing;
+mod navigation;
+pub(crate) mod style;
+mod toolbar;
+mod tree;
+
+use std::path::PathBuf;
+
+use eframe::egui::*;
+use egui_phosphor::regular as ic;
+
+use crate::{
+    app::{Dialog, Explorer},
+    browser::Sort,
+    files::{self, Change, Entry, format_size},
+};
+pub use icons::IconTheme;
+pub use navigation::places;
+use style::*;
+pub use style::{configure, window_icon};
+
+fn area(x: f32, y: f32, w: f32, h: f32) -> Rect {
+    Rect::from_min_size(pos2(x, y), vec2(w, h))
+}
+
+fn line(ui: &Ui, from: Pos2, to: Pos2) {
+    ui.painter()
+        .line_segment([from, to], Stroke::new(1_f32, BORDER));
+}
+
+fn count(n: usize) -> String {
+    if n == 1 {
+        "1 item".into()
+    } else {
+        format!("{n} items")
+    }
+}
+
+impl Explorer {
+    pub fn draw(&mut self, ctx: &Context) {
+        self.poll();
+        if self.editor.is_none() && self.image.is_none() {
+            self.shortcuts(ctx);
+        }
+        let max_side = (ctx.content_rect().width() - 560.).clamp(162., 520.);
+        SidePanel::left("folders")
+            .default_width(240.)
+            .width_range(162.0..=max_side)
+            .frame(Frame::NONE.fill(PALE))
+            .show(ctx, |ui| {
+                if self.busy()
+                    || self.dialog.is_some()
+                    || self.preview.expanded
+                    || self.preview.saving()
+                {
+                    ui.disable();
+                }
+                let rect = ui.max_rect();
+                self.sidebar(ui, rect);
+            });
+        if let Some(path) = self.image.clone() {
+            self.image_pane(ctx, &path);
+            return;
+        }
+        if let Some(editor) = &mut self.editor {
+            if editor.show(ctx) {
+                self.editor = None;
+                self.refresh(ctx);
+            } else if let Some(path) = editor.document_path().map(PathBuf::from)
+                && path.parent() != Some(self.browser.folder.as_path())
+                && !self.busy()
+                && self.error.is_none()
+            {
+                self.follow_document(ctx, &path);
+            }
+            return;
+        }
+        CentralPanel::default()
+            .frame(Frame::NONE.fill(WHITE))
+            .show(ctx, |ui| {
+                let rect = ui.max_rect();
+                let w = rect.right();
+                let h = rect.height();
+                let side = rect.left();
+                let mut main = ui.new_child(UiBuilder::new().max_rect(rect));
+                if self.busy() || self.dialog.is_some() {
+                    main.disable();
+                }
+                self.navigation(&mut main, area(side, 0., w - side, 66.));
+                let tools = if self.classic { 76. } else { 56. };
+                self.toolbar(&mut main, area(side, 66., w - side, tools));
+                let bottom = h - 34.;
+                let base = 66. + tools;
+                let top = if self.error.is_some() {
+                    base + 44.
+                } else {
+                    base
+                };
+                self.listing(&mut main, area(side, top, w - side, bottom - top));
+                if let Some(error) = &self.error {
+                    let r = area(side, base, w - side, 44.);
+                    ui.painter()
+                        .rect_filled(r, 0, Color32::from_rgb(255, 243, 241));
+                    centered(
+                        ui,
+                        pos2(side + 26., base + 22.),
+                        ic::WARNING_CIRCLE,
+                        19.,
+                        RED,
+                    );
+                    label(
+                        ui,
+                        area(side + 46., base, w - side - 92., 44.),
+                        error,
+                        14.,
+                        RED,
+                    );
+                    ui.interact(r, Id::new("error"), Sense::hover())
+                        .on_hover_text(error);
+                    if icon_button(
+                        ui,
+                        area(w - 40., base + 6., 32., 32.),
+                        ic::X,
+                        "Dismiss",
+                        true,
+                        false,
+                    ) {
+                        self.error = None;
+                    }
+                }
+                let bar = area(side, bottom, w - side, 34.);
+                ui.painter().rect_filled(bar, 0, PALE);
+                line(ui, bar.left_top(), bar.right_top());
+                let mut status = count(self.browser.visible.len());
+                if !self.browser.selected.is_empty() {
+                    status += &format!("     •     {} selected", self.browser.selected.len());
+                }
+                label(ui, bar.shrink2(vec2(22., 0.)), &status, 13., MUTED);
+                let note = if self.busy() {
+                    self.status.into()
+                } else if let Some(c) = &self.clipboard {
+                    format!(
+                        "{} ready to {}",
+                        count(c.paths.len()),
+                        if c.cut { "move" } else { "paste" }
+                    )
+                } else {
+                    String::new()
+                };
+                ui.painter().text(
+                    bar.right_center() - vec2(20., 0.),
+                    Align2::RIGHT_CENTER,
+                    note,
+                    FontId::proportional(13.),
+                    BLUE,
+                );
+            });
+        self.show_dialog(ctx);
+    }
+
+    fn image_pane(&mut self, ctx: &Context, path: &std::path::Path) {
+        let mut back = !self.preview.expanded && ctx.input(|i| i.key_pressed(Key::Escape));
+        CentralPanel::default()
+            .frame(Frame::new().fill(WHITE).inner_margin(18))
+            .show(ctx, |ui| {
+                ui.spacing_mut().interact_size.y = 28.;
+                ui.horizontal(|ui| {
+                    back |= ui.button(format!("{}  Back", ic::ARROW_LEFT)).clicked();
+                    ui.add(
+                        Label::new(
+                            RichText::new(path.file_name().unwrap_or_default().to_string_lossy())
+                                .strong(),
+                        )
+                        .truncate(),
+                    )
+                    .on_hover_text(path.display().to_string());
+                });
+                ui.separator();
+                self.preview.show(ui, path);
+            });
+        if self.preview.saving() && ctx.input(|i| i.viewport().close_requested()) {
+            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+        }
+        if back && !self.preview.saving() {
+            self.image = None;
+            self.preview.invalidate();
+            if !self
+                .editor
+                .as_ref()
+                .is_some_and(|editor| editor.in_folder_search())
+            {
+                self.editor = None;
+                self.refresh(ctx);
+            }
+        }
+        if std::mem::take(&mut self.preview.saved_copy) && !back {
+            self.refresh(ctx);
+        }
+    }
+
+    fn show_dialog(&mut self, ctx: &Context) {
+        let Some(dialog) = &self.dialog else {
+            return;
+        };
+        let (title, action, color) = match dialog {
+            Dialog::Create => ("New folder", "Create", BLUE),
+            Dialog::Rename(_) => ("Rename item", "Rename", BLUE),
+            Dialog::Move(_) => ("Move to folder", "Move", BLUE),
+            Dialog::Trash(_) => ("Move to trash?", "Move to trash", RED),
+        };
+        let mut accept = false;
+        let mut cancel = false;
+        let modal = Modal::new(Id::new("dialog"))
+            .frame(Frame::window(&ctx.style()).inner_margin(22))
+            .show(ctx, |ui| {
+                ui.set_width(364.);
+                ui.heading(title);
+                ui.add_space(8.);
+                let valid = if let Dialog::Trash(paths) = dialog {
+                    let name = if paths.len() == 1 {
+                        format!(
+                            "“{}”",
+                            paths[0].file_name().unwrap_or_default().to_string_lossy()
+                        )
+                    } else {
+                        count(paths.len())
+                    };
+                    ui.label(format!("This will move {name} to the system trash."));
+                    true
+                } else {
+                    let edit = ui.add(
+                        TextEdit::singleline(&mut self.input)
+                            .desired_width(f32::INFINITY)
+                            .margin(8.),
+                    );
+                    if self.focus_name {
+                        focus_all(ui, &edit, self.input.chars().count());
+                        self.focus_name = false;
+                    }
+                    let check = if matches!(dialog, Dialog::Move(_)) {
+                        if self.input.is_empty() {
+                            Err(std::io::Error::other("Enter the destination folder path."))
+                        } else {
+                            Ok(())
+                        }
+                    } else {
+                        files::validate_name(&self.input)
+                    };
+                    if let Err(e) = &check {
+                        ui.colored_label(RED, e.to_string());
+                    }
+                    accept = edit.lost_focus()
+                        && ui.input(|i| i.key_pressed(Key::Enter))
+                        && check.is_ok();
+                    check.is_ok()
+                };
+                ui.add_space(10.);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    accept |= ui
+                        .add_enabled(
+                            valid,
+                            Button::new(RichText::new(action).color(WHITE)).fill(color),
+                        )
+                        .clicked();
+                    cancel = ui.button("Cancel").clicked();
+                });
+            });
+        if cancel || modal.should_close() {
+            self.dialog = None;
+        } else if accept {
+            let change = match self.dialog.take().unwrap() {
+                Dialog::Create => Change::NewFolder(self.input.clone()),
+                Dialog::Rename(path) => Change::Rename(path, self.input.clone()),
+                Dialog::Move(paths) => Change::Move(paths, self.browser.folder.join(&self.input)),
+                Dialog::Trash(paths) => Change::Trash(paths),
+            };
+            self.change(ctx, change);
+        }
+    }
+}

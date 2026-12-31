@@ -1,0 +1,520 @@
+use eframe::egui::{Context, Event, Key};
+use std::{
+    io,
+    path::{Path, PathBuf},
+    sync::mpsc::{self, Receiver, TryRecvError},
+    thread,
+};
+
+use crate::{
+    browser::{Browser, Travel},
+    files::{self, Change, Clipboard, Entry},
+    ui::places,
+};
+
+pub enum Dialog {
+    Create,
+    Rename(PathBuf),
+    Move(Vec<PathBuf>),
+    Trash(Vec<PathBuf>),
+}
+
+struct Load {
+    folder: PathBuf,
+    travel: Travel,
+    entries: io::Result<Vec<Entry>>,
+    selection: io::Result<Vec<PathBuf>>,
+}
+
+pub struct Explorer {
+    pub classic: bool,
+    pub icon_theme: crate::ui::IconTheme,
+    pub editor: Option<crate::editor::Editor>,
+    pub browser: Browser,
+    pub places: Vec<(&'static str, String, PathBuf)>,
+    pub grid: bool,
+    pub columns: usize,
+    pub tree: crate::tree::FolderTree,
+    pub quick_access: bool,
+    pub image: Option<PathBuf>,
+    pub preview: crate::preview::Preview,
+    pub clipboard: Option<Clipboard>,
+    pub address: Option<String>,
+    pub focus_address: bool,
+    pub focus_search: bool,
+    pub dialog: Option<Dialog>,
+    pub input: String,
+    pub focus_name: bool,
+    pub error: Option<String>,
+    pub status: &'static str,
+    pending: Option<Receiver<Load>>,
+}
+
+impl Explorer {
+    pub fn new(ctx: &Context, folder: PathBuf) -> Self {
+        let mut app = Self {
+            classic: crate::platform::classic(),
+            icon_theme: crate::ui::IconTheme::from_id(&crate::platform::icon_theme()),
+            editor: None,
+            browser: Browser::new(folder),
+            places: places(),
+            grid: false,
+            columns: 1,
+            tree: Default::default(),
+            quick_access: crate::platform::quick_access(),
+            image: None,
+            preview: Default::default(),
+            clipboard: None,
+            address: None,
+            focus_address: false,
+            focus_search: false,
+            dialog: None,
+            input: String::new(),
+            focus_name: false,
+            error: None,
+            status: "",
+            pending: None,
+        };
+        app.refresh(ctx);
+        app
+    }
+
+    pub fn busy(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    fn load(&mut self, ctx: &Context, folder: PathBuf, travel: Travel, change: Option<Change>) {
+        if self.busy() {
+            return;
+        }
+        self.address = None;
+        self.error = None;
+        self.status = match change {
+            Some(Change::Paste(_)) => "Transferring items…",
+            Some(Change::Trash(_)) => "Moving to trash…",
+            Some(_) => "Updating folder…",
+            None => "Loading…",
+        };
+        let previous = if travel == Travel::Refresh {
+            self.browser.selection()
+        } else {
+            vec![]
+        };
+        let (tx, rx) = mpsc::channel();
+        self.pending = Some(rx);
+        let ctx = ctx.clone();
+        thread::spawn(move || {
+            let selection = match change {
+                Some(change) => change.apply(&folder),
+                None => Ok(previous),
+            };
+            let entries = files::list(&folder);
+            let _ = tx.send(Load {
+                folder,
+                travel,
+                entries,
+                selection,
+            });
+            ctx.request_repaint();
+        });
+    }
+
+    pub fn poll(&mut self) {
+        let Some(rx) = &self.pending else { return };
+        let result = rx.try_recv();
+        if matches!(result, Err(TryRecvError::Empty)) {
+            return;
+        }
+        self.pending = None;
+        self.status = "";
+        match result {
+            Ok(load) => {
+                match load.entries {
+                    Ok(entries) => {
+                        if self.image.is_none() {
+                            self.preview.invalidate();
+                        }
+                        self.browser.loaded(load.folder, load.travel, entries);
+                        self.tree
+                            .loaded(&self.browser, load.travel == Travel::Refresh);
+                        if let Ok(paths) = load.selection.as_ref() {
+                            self.browser.restore(paths.clone());
+                            if load.travel != Travel::Refresh {
+                                self.browser.reveal = Some(0);
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        self.error = Some(format!("Cannot read {}. {e}", load.folder.display()))
+                    }
+                }
+                if let Err(e) = load.selection {
+                    self.error = Some(e.to_string());
+                }
+            }
+            Err(_) => self.error = Some("The file operation was interrupted.".into()),
+        }
+    }
+
+    pub fn visit(&mut self, ctx: &Context, path: PathBuf) {
+        if self.editor.as_mut().is_some_and(|e| !e.can_leave()) {
+            return;
+        }
+        self.editor = None;
+        self.image = None;
+        self.preview.invalidate();
+        if path == self.browser.folder {
+            self.browser.reveal = self.browser.cursor;
+            self.refresh(ctx);
+        } else {
+            self.load(ctx, path, Travel::Visit, None);
+        }
+    }
+
+    pub fn refresh(&mut self, ctx: &Context) {
+        self.load(ctx, self.browser.folder.clone(), Travel::Refresh, None);
+    }
+
+    pub fn follow_document(&mut self, ctx: &Context, path: &Path) {
+        if let Some(parent) = path.parent() {
+            self.load(ctx, parent.to_owned(), Travel::Visit, None);
+        }
+    }
+
+    pub fn history(&mut self, ctx: &Context, back: bool) {
+        let (stack, travel) = if back {
+            (&self.browser.back, Travel::Back)
+        } else {
+            (&self.browser.forward, Travel::Forward)
+        };
+        if let Some(path) = stack.last() {
+            self.load(ctx, path.clone(), travel, None);
+        }
+    }
+
+    pub fn up(&mut self, ctx: &Context) {
+        if let Some(p) = self.browser.parent() {
+            self.visit(ctx, p);
+        }
+    }
+
+    pub fn edit_address(&mut self) {
+        self.address = Some(self.browser.folder.to_string_lossy().into_owned());
+        self.focus_address = true;
+    }
+
+    pub fn submit_address(&mut self, ctx: &Context, address: &str) {
+        let path = Path::new(address);
+        let target = if let Ok(tail) = path.strip_prefix("~")
+            && let Some(home) = dirs::home_dir()
+        {
+            home.join(tail)
+        } else {
+            self.browser.folder.join(path)
+        };
+        match std::path::absolute(target) {
+            Ok(path) => self.visit(ctx, path),
+            Err(e) => self.error = Some(e.to_string()),
+        }
+    }
+
+    pub fn viewing(&self) -> Option<&Path> {
+        self.image
+            .as_deref()
+            .or_else(|| self.editor.as_ref()?.document_path())
+    }
+
+    pub fn view_file(&mut self, index: usize) {
+        let file = &self.browser.entries[index];
+        if file.folder || self.viewing() == Some(&file.path) {
+            return;
+        }
+        if self.editor.as_mut().is_some_and(|e| !e.can_leave()) {
+            return;
+        }
+        if crate::preview::supported(file) {
+            // Keep the search session available when browsing through images.
+            if let Some(editor) = &mut self.editor {
+                editor.clear_document();
+            }
+            self.image = Some(file.path.clone());
+        } else {
+            let result = match &mut self.editor {
+                Some(editor) => editor.open_document(&file.path, 0),
+                None => {
+                    crate::editor::Editor::open(&file.path).map(|editor| self.editor = Some(editor))
+                }
+            };
+            if let Err(e) = result {
+                let message = format!("Cannot preview {}. {e}", file.name);
+                if self.image.is_some() {
+                    self.preview.report_error(message);
+                } else if let Some(editor) = &mut self.editor {
+                    editor.report_error(message);
+                }
+                return;
+            }
+            self.image = None;
+            self.preview.invalidate();
+        }
+        self.error = None;
+        self.browser.restore(vec![file.path.clone()]);
+    }
+
+    pub fn view_selected(&mut self) {
+        if self.browser.selected.len() == 1
+            && let Some(&pos) = self.browser.selected.first()
+        {
+            self.view_file(self.browser.visible[pos]);
+        }
+    }
+
+    pub fn open(&mut self, ctx: &Context, pos: usize) {
+        let entry = self.browser.entry(pos);
+        if entry.folder {
+            self.visit(ctx, entry.path.clone());
+        } else if let Err(e) = open::that_detached(&entry.path) {
+            self.error = Some(format!("Cannot open {}. {e}", entry.name));
+        }
+    }
+
+    pub fn change(&mut self, ctx: &Context, change: Change) {
+        if self.browser.is_pc() {
+            return;
+        }
+        self.load(
+            ctx,
+            self.browser.folder.clone(),
+            Travel::Refresh,
+            Some(change),
+        );
+    }
+
+    pub fn copy(&mut self, ctx: &Context, cut: bool) {
+        if self.browser.is_pc() {
+            return;
+        }
+        if self.browser.selected.is_empty() {
+            return;
+        }
+        let paths = self.browser.selection();
+        ctx.copy_text(clipboard_text(&paths));
+        self.clipboard = Some(Clipboard { paths, cut });
+    }
+
+    pub fn paste(&mut self, ctx: &Context) {
+        if self.browser.is_pc() {
+            return;
+        }
+        if let Some(clipboard) = self.clipboard.clone() {
+            if clipboard.cut {
+                self.clipboard = None;
+            }
+            self.change(ctx, Change::Paste(clipboard));
+        }
+    }
+
+    pub fn prompt(&mut self, dialog: Dialog) {
+        if self.browser.is_pc() {
+            return;
+        }
+        self.input = match &dialog {
+            Dialog::Move(_) => self.browser.folder.display().to_string(),
+            Dialog::Rename(path) => path
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned(),
+            Dialog::Create => "New folder".into(),
+            Dialog::Trash(_) => String::new(),
+        };
+        self.focus_name = true;
+        self.dialog = Some(dialog);
+    }
+
+    pub fn rename(&mut self) {
+        if self.browser.selected.len() == 1 {
+            self.prompt(Dialog::Rename(self.browser.selection().remove(0)));
+        }
+    }
+
+    pub fn trash(&mut self) {
+        if !self.browser.selected.is_empty() {
+            self.prompt(Dialog::Trash(self.browser.selection()));
+        }
+    }
+
+    pub fn move_to(&mut self) {
+        if !self.browser.selected.is_empty() {
+            self.prompt(Dialog::Move(self.browser.selection()));
+        }
+    }
+
+    pub fn copy_path(&mut self, ctx: &Context) {
+        if self.browser.is_pc() && self.browser.selected.is_empty() {
+            return;
+        }
+        let mut paths = self.browser.selection();
+        if paths.is_empty() {
+            paths.push(self.browser.folder.clone());
+        }
+        ctx.copy_text(clipboard_text(&paths));
+        self.clipboard = None;
+    }
+
+    pub fn terminal(&mut self, path: &Path) {
+        if let Err(e) = crate::platform::terminal(path) {
+            self.error = Some(e.to_string());
+        }
+    }
+
+    pub fn terminal_here(&mut self) {
+        let target = self
+            .browser
+            .selected
+            .first()
+            .filter(|_| self.browser.selected.len() == 1)
+            .map(|i| self.browser.entry(*i))
+            .filter(|entry| entry.folder)
+            .map_or_else(|| self.browser.folder.clone(), |entry| entry.path.clone());
+        self.terminal(&target);
+    }
+
+    pub fn edit(&mut self) {
+        if let [path] = self.browser.selection().as_slice() {
+            match crate::editor::Editor::open(path) {
+                Ok(editor) => self.editor = Some(editor),
+                Err(e) => self.error = Some(format!("Cannot edit {}. {e}", path.display())),
+            }
+        }
+    }
+
+    pub fn find_in_files(&mut self) {
+        if self.browser.is_pc() && self.browser.selected.len() != 1 {
+            return;
+        }
+        let path = if self.browser.selected.len() == 1 {
+            let item = self.browser.entry(*self.browser.selected.first().unwrap());
+            if !item.folder {
+                self.edit();
+                if let Some(editor) = &mut self.editor {
+                    editor.focus_find();
+                }
+                return;
+            }
+            item.path.clone()
+        } else {
+            self.browser.folder.clone()
+        };
+        self.editor = Some(crate::editor::Editor::folder(path));
+    }
+
+    pub fn shortcuts(&mut self, ctx: &Context) {
+        if self.dialog.is_some() || self.busy() {
+            return;
+        }
+        let editing = ctx.memory(|m| {
+            m.has_focus(eframe::egui::Id::new("search"))
+                || m.has_focus(eframe::egui::Id::new("path"))
+        });
+        let events = ctx.input(|i| i.events.clone());
+        for event in events {
+            if self.busy() || self.dialog.is_some() || self.viewing().is_some() {
+                break;
+            }
+            match event {
+                Event::Copy if !editing && ctx.input(|i| i.modifiers.shift) => self.copy_path(ctx),
+                Event::Copy | Event::Cut if !editing => self.copy(ctx, matches!(event, Event::Cut)),
+                Event::Paste(text) if !editing => {
+                    if self
+                        .clipboard
+                        .as_ref()
+                        .is_some_and(|c| clipboard_text(&c.paths).replace("\r\n", "\n") == text)
+                    {
+                        self.paste(ctx);
+                    }
+                }
+                Event::Key {
+                    key,
+                    modifiers: m,
+                    pressed: true,
+                    repeat,
+                    ..
+                } => {
+                    if m.command && key == Key::L {
+                        self.edit_address();
+                        continue;
+                    }
+                    if m.command && (key == Key::F && m.shift || key == Key::H) {
+                        self.find_in_files();
+                        break;
+                    }
+                    if m.command && key == Key::F {
+                        self.focus_search = true;
+                        continue;
+                    }
+                    if editing {
+                        continue;
+                    }
+                    if repeat
+                        && !matches!(
+                            key,
+                            Key::ArrowDown | Key::ArrowUp | Key::ArrowLeft | Key::ArrowRight
+                        )
+                    {
+                        continue;
+                    }
+                    let step = self.columns as isize;
+                    match key {
+                        Key::F5 => self.refresh(ctx),
+                        Key::F4 => self.edit(),
+                        Key::M if m.command => self.move_to(),
+                        Key::ArrowLeft if m.alt => self.history(ctx, true),
+                        Key::ArrowRight if m.alt => self.history(ctx, false),
+                        Key::Backspace => self.up(ctx),
+                        Key::ArrowUp if m.alt => self.up(ctx),
+                        Key::ArrowUp => self.browser.step(-step, m.shift),
+                        Key::ArrowDown => self.browser.step(step, m.shift),
+                        Key::ArrowLeft if self.grid => self.browser.step(-1, m.shift),
+                        Key::ArrowRight if self.grid => self.browser.step(1, m.shift),
+                        Key::Space if m.is_none() => self.view_selected(),
+                        Key::Enter if self.browser.selected.len() == 1 => {
+                            self.open(ctx, *self.browser.selected.first().unwrap())
+                        }
+                        Key::A if m.command => {
+                            self.browser.selected.extend(0..self.browser.visible.len())
+                        }
+                        Key::N if m.command && m.shift => self.prompt(Dialog::Create),
+                        Key::F2 => self.rename(),
+                        Key::Delete => self.trash(),
+                        Key::Escape => {
+                            if self.browser.query.is_empty() {
+                                self.browser.clear();
+                            } else {
+                                self.browser.query.clear();
+                                self.browser.filter();
+                            }
+                            self.error = None;
+                        }
+                        _ => {}
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+fn clipboard_text(paths: &[PathBuf]) -> String {
+    paths
+        .iter()
+        .map(|p| p.to_string_lossy())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+impl eframe::App for Explorer {
+    fn update(&mut self, ctx: &Context, _: &mut eframe::Frame) {
+        self.draw(ctx);
+    }
+}

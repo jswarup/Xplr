@@ -1,0 +1,924 @@
+use crate::{
+    app::Explorer,
+    browser::{Browser, Sort, Travel},
+    files::{self, Change, Clipboard},
+    preview,
+    search::{self, Query},
+    ui,
+};
+use eframe::egui::*;
+use std::{
+    fs,
+    path::Path,
+    sync::Arc,
+    thread,
+    time::{Duration, Instant},
+};
+use tempfile::tempdir;
+
+#[test]
+fn create_rename_move_and_collision() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let from = root.join("first.txt");
+    fs::write(&from, "hello").unwrap();
+    let new = root.join("second.txt");
+    Change::Rename(from.clone(), "second.txt".into())
+        .apply(root)
+        .unwrap();
+    assert!(!from.exists());
+    fs::write(&from, "other").unwrap();
+    assert!(
+        Change::Rename(from.clone(), "second.txt".into())
+            .apply(root)
+            .is_err()
+    );
+    let folder = Change::NewFolder("destination".into())
+        .apply(root)
+        .unwrap()
+        .remove(0);
+    Change::Move(vec![new.clone()], folder.clone())
+        .apply(root)
+        .unwrap();
+    assert!(!new.exists());
+    assert_eq!(
+        fs::read_to_string(folder.join("second.txt")).unwrap(),
+        "hello"
+    );
+    assert_eq!(fs::read_to_string(from).unwrap(), "other");
+    for invalid in ["", ".", "..", "../outside", r"a\b", "a/b", "  "] {
+        assert!(Change::NewFolder(invalid.into()).apply(root).is_err());
+    }
+}
+
+#[test]
+fn recursive_copy_never_overwrites_or_recurses_into_itself() {
+    let dir = tempdir().unwrap();
+    let src = dir.path().join("src");
+    let inner = src.join("inner");
+    fs::create_dir_all(&inner).unwrap();
+    fs::write(inner.join("hello"), "world").unwrap();
+    let copy = || {
+        Change::Paste(Clipboard {
+            paths: vec![src.clone()],
+            cut: false,
+        })
+    };
+    assert!(copy().apply(&inner).is_err());
+    let dest = copy().apply(dir.path()).unwrap().remove(0);
+    assert_eq!(
+        fs::read_to_string(dest.join("inner/hello")).unwrap(),
+        "world"
+    );
+    assert!(copy().apply(dir.path()).is_err());
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+}
+
+#[test]
+fn history_filter_multi_selection_and_sort() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    fs::create_dir(root.join("sub")).unwrap();
+    for (name, data) in [("a.txt", "abc"), ("B.txt", "1"), (".hidden", "")] {
+        fs::write(root.join(name), data).unwrap();
+    }
+    let mut browser = Browser::new(root.into());
+    browser.loaded(root.into(), Travel::Refresh, files::list(root).unwrap());
+    assert_eq!(browser.visible.len(), 3);
+    assert!(browser.entry(0).folder);
+    browser.select(1, false, false);
+    browser.step(1, true);
+    assert_eq!(browser.selected.len(), 2);
+    browser.sort_by(Sort::Size);
+    assert_eq!(browser.entry(1).name, "a.txt");
+    assert_eq!(browser.selected.len(), 2);
+    browser.query = "b.TXT".into();
+    browser.filter();
+    assert_eq!(browser.visible.len(), 1);
+    assert!(browser.selected.is_empty());
+    browser.loaded(root.join("sub"), Travel::Visit, vec![]);
+    browser.loaded(root.into(), Travel::Back, files::list(root).unwrap());
+    assert_eq!(browser.forward, vec![root.join("sub")]);
+    assert!(browser.query.is_empty());
+    browser.show_hidden = true;
+    browser.filter();
+    assert_eq!(browser.visible.len(), 4);
+}
+
+#[test]
+fn replace_groups_case_words_unicode_and_single_match() {
+    let q = Query {
+        find: "(café) (\\d+)".into(),
+        regex: true,
+        ..Default::default()
+    };
+    assert_eq!(
+        q.replace("café 2, CAFÉ 3", r"$2-\U$1", false, Some(1))
+            .unwrap(),
+        "café 2, 3-CAFÉ"
+    );
+    let q = Query {
+        find: "word".into(),
+        whole: true,
+        ..Default::default()
+    };
+    assert_eq!(
+        q.replace("WORD word Words", "text", true, None).unwrap(),
+        "TEXT text Words"
+    );
+    assert_eq!(q.replace("word", "$1", false, None).unwrap(), "$1");
+    assert!(
+        Query {
+            find: "[".into(),
+            regex: true,
+            ..Default::default()
+        }
+        .compile()
+        .is_err()
+    );
+}
+
+#[test]
+fn replacement_expands_whole_match_and_numbered_groups() {
+    let query = Query {
+        find: r"([a-z]+):(\d+)".into(),
+        regex: true,
+        ..Default::default()
+    };
+    let output = query
+        .replace("id:42", "$2/$1 [$&] $0 $$", false, None)
+        .unwrap();
+    assert_eq!(output, "42/id [id:42] id:42 $");
+}
+
+#[test]
+fn replacement_distinguishes_optional_and_unknown_groups() {
+    let query = Query {
+        find: r"(\d+)(px)?".into(),
+        regex: true,
+        ..Default::default()
+    };
+    assert_eq!(
+        query.replace("7 8px", "$2[$1]$3", false, None).unwrap(),
+        "[7]$3 px[8]$3"
+    );
+    assert_eq!(
+        query.replace("7", "$10/$01/$99", false, None).unwrap(),
+        "70/71/$99"
+    );
+}
+
+#[test]
+fn replacement_uses_two_digits_when_available() {
+    let query = Query {
+        find: "(.)".repeat(10),
+        regex: true,
+        ..Default::default()
+    };
+    assert_eq!(
+        query
+            .replace("abcdefghij", "$10$100$11", false, None)
+            .unwrap(),
+        "jj0a1"
+    );
+}
+
+#[test]
+fn replacement_preserves_literal_mode_and_unknown_escapes() {
+    let mut query = Query {
+        find: "item".into(),
+        ..Default::default()
+    };
+    let input = r"$0\n\t\\\q$\n$";
+    assert_eq!(query.replace("item", input, false, None).unwrap(), input);
+    query.regex = true;
+    assert_eq!(
+        query.replace("item", input, false, None).unwrap(),
+        "item\n\t\\\\q$\\n$"
+    );
+}
+
+#[test]
+fn replacement_case_commands_apply_to_one_capture() {
+    let query = Query {
+        find: "(.+)".into(),
+        regex: true,
+        ..Default::default()
+    };
+    let output = query
+        .replace("ßÉa", r"\u\L$1|\U$1|\l$1|$1", true, None)
+        .unwrap();
+    assert_eq!(output, "SSéa|SSÉA|ßÉa|ßÉa");
+}
+
+#[test]
+fn preserve_case_follows_words_and_separated_identifiers() {
+    let query = Query {
+        find: r"\S+".into(),
+        regex: true,
+        ..Default::default()
+    };
+    assert_eq!(
+        query
+            .replace("NEW Old title", "pageName", true, None)
+            .unwrap(),
+        "PAGENAME PageName pagename"
+    );
+    assert_eq!(
+        query.replace("abc_DEF", "Tag_Name", true, None).unwrap(),
+        "tag_NAME"
+    );
+    assert_eq!(
+        query.replace("UP-Down", "left-right", true, None).unwrap(),
+        "LEFT-Right"
+    );
+}
+
+#[test]
+fn repeated_capture_expansion_respects_editor_limit() {
+    let query = Query {
+        find: "(.+)".into(),
+        regex: true,
+        ..Default::default()
+    };
+    let input = "x".repeat(8192);
+    assert!(
+        query
+            .replace(&input, &"$1".repeat(513), false, None)
+            .is_err()
+    );
+}
+
+#[test]
+fn folder_replacement_respects_preview_and_concurrent_changes() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir(root.join("sub")).unwrap();
+    fs::create_dir(root.join(".git")).unwrap();
+    for name in ["a", "b", "sub/c", ".git/d"] {
+        fs::write(root.join(name), "hello\r\nHELLO").unwrap();
+    }
+    fs::write(root.join("binary"), b"hello\0").unwrap();
+    let q = Query {
+        find: "hello".into(),
+        ..Default::default()
+    };
+    let mut results = search::scan(root, &q.compile().unwrap(), Arc::default());
+    assert_eq!(results.files.len(), 3);
+    assert_eq!(results.skipped, 1);
+    results
+        .files
+        .iter_mut()
+        .find(|f| f.path.ends_with("b"))
+        .unwrap()
+        .included = false;
+    fs::write(root.join("a"), "changed externally").unwrap();
+    let note = search::replace_files(results, q, "bye".into(), true);
+    assert!(note.contains("Updated 1"), "{note}");
+    assert_eq!(
+        fs::read_to_string(root.join("a")).unwrap(),
+        "changed externally"
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("b")).unwrap(),
+        "hello\r\nHELLO"
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("sub/c")).unwrap(),
+        "bye\r\nBYE"
+    );
+    assert_eq!(
+        fs::read_to_string(root.join(".git/d")).unwrap(),
+        "hello\r\nHELLO"
+    );
+}
+
+#[test]
+fn image_preview_is_proportional_and_rejects_corrupt_input() {
+    let dir = tempdir().unwrap();
+    let file = dir.path().join("picture.png");
+    image::RgbImage::from_pixel(1920, 960, image::Rgb([15, 100, 225]))
+        .save(&file)
+        .unwrap();
+    let decoded = preview::decode(&file).unwrap();
+    assert_eq!(decoded.dimensions, (1920, 960));
+    assert_eq!(decoded.pixels.size, [1600, 800]);
+    assert_eq!(decoded.pixels.pixels[0], Color32::from_rgb(15, 100, 225));
+    fs::write(&file, b"no image").unwrap();
+    assert!(preview::decode(&file).is_err());
+}
+
+fn ready(app: &mut Explorer) {
+    let start = Instant::now();
+    while app.busy() {
+        assert!(start.elapsed() < Duration::from_secs(10));
+        thread::sleep(Duration::from_millis(2));
+        app.poll();
+    }
+}
+
+fn frame(app: &mut Explorer, ctx: &Context, events: Vec<Event>) {
+    let modifiers = events
+        .iter()
+        .find_map(|e| match e {
+            Event::Key { modifiers, .. } => Some(*modifiers),
+            _ => None,
+        })
+        .unwrap_or_default();
+    let input = RawInput {
+        modifiers,
+        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1120., 720.))),
+        events,
+        ..Default::default()
+    };
+    let _ = ctx.run(input, |ctx| app.draw(ctx));
+}
+
+fn key(key: Key, modifiers: Modifiers) -> Event {
+    Event::Key {
+        key,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers,
+    }
+}
+
+fn tap(app: &mut Explorer, ctx: &Context, button: Key) {
+    let down = key(button, Modifiers::NONE);
+    let mut up = down.clone();
+    if let Event::Key { pressed, .. } = &mut up {
+        *pressed = false;
+    }
+    frame(app, ctx, vec![down, up]);
+}
+
+#[test]
+fn gui_edit_save_and_discard_prompt() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("draft.txt");
+    fs::write(&path, "Example").unwrap();
+    let (ctx, mut app) = make_app(dir.path());
+    app.browser.select(0, false, false);
+    app.edit();
+    frame(&mut app, &ctx, vec![]);
+    click(&mut app, &ctx, pos2(390., 204.));
+    frame(&mut app, &ctx, vec![Event::Text(" edit".into())]);
+    frame(&mut app, &ctx, vec![key(Key::S, Modifiers::COMMAND)]);
+    let saved = fs::read_to_string(&path).unwrap();
+    assert!(saved.contains(" edit"), "file content was {saved:?}");
+    frame(&mut app, &ctx, vec![Event::Text(" unsaved".into())]);
+    frame(&mut app, &ctx, vec![key(Key::Escape, Modifiers::NONE)]);
+    assert!(app.editor.is_some());
+    assert_eq!(fs::read_to_string(&path).unwrap(), saved);
+}
+
+#[test]
+fn gui_internal_copy_paste_then_cut_paste() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let file = root.join("notes.txt");
+    fs::write(&file, "sample").unwrap();
+    let dest = root.join("destination");
+    fs::create_dir(&dest).unwrap();
+    let (ctx, mut app) = make_app(root);
+    app.browser.select(1, false, false);
+    frame(&mut app, &ctx, vec![Event::Copy]);
+    app.visit(&ctx, dest.clone());
+    ready(&mut app);
+    frame(
+        &mut app,
+        &ctx,
+        vec![Event::Paste(file.display().to_string())],
+    );
+    ready(&mut app);
+    assert_eq!(
+        fs::read_to_string(dest.join("notes.txt")).unwrap(),
+        "sample"
+    );
+    assert!(file.exists());
+    let next = root.join("second");
+    fs::create_dir(&next).unwrap();
+    frame(&mut app, &ctx, vec![Event::Cut]);
+    app.visit(&ctx, next.clone());
+    ready(&mut app);
+    frame(
+        &mut app,
+        &ctx,
+        vec![Event::Paste(dest.join("notes.txt").display().to_string())],
+    );
+    ready(&mut app);
+    assert!(next.join("notes.txt").is_file());
+    assert!(!dest.join("notes.txt").exists());
+    assert!(app.clipboard.is_none());
+}
+
+fn click(app: &mut Explorer, ctx: &Context, pos: Pos2) {
+    for pressed in [true, false] {
+        frame(
+            app,
+            ctx,
+            vec![
+                Event::PointerMoved(pos),
+                Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+        );
+    }
+}
+
+fn make_app(path: &Path) -> (Context, Explorer) {
+    let ctx = Context::default();
+    ui::configure(&ctx);
+    let mut app = Explorer::new(&ctx, path.to_owned());
+    app.classic = false;
+    app.quick_access = false;
+    app.icon_theme = ui::IconTheme::Xplr;
+    ready(&mut app);
+    frame(&mut app, &ctx, vec![]);
+    (ctx, app)
+}
+
+fn pane_label(app: &mut Explorer, ctx: &Context, text: &str) -> Pos2 {
+    let start = Instant::now();
+    loop {
+        let output = ctx.run(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1120., 720.))),
+                ..Default::default()
+            },
+            |ctx| app.draw(ctx),
+        );
+        for shape in output.shapes {
+            if let Shape::Text(t) = shape.shape
+                && t.pos.x > 240.
+                && t.galley.text().contains(text)
+            {
+                return t.pos + vec2(4., 7.);
+            }
+        }
+        assert!(start.elapsed() < Duration::from_secs(5), "Missing {text}");
+        thread::sleep(Duration::from_millis(3));
+    }
+}
+
+#[test]
+fn arrows_select_and_space_previews_in_list_and_grid() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    fs::write(root.join("a.txt"), "first").unwrap();
+    image::RgbImage::new(4, 2).save(root.join("b.png")).unwrap();
+    fs::write(root.join("c.txt"), "third").unwrap();
+    for (grid, next, previous) in [
+        (false, Key::ArrowDown, Key::ArrowUp),
+        (true, Key::ArrowRight, Key::ArrowLeft),
+    ] {
+        let (ctx, mut app) = make_app(root);
+        app.grid = grid;
+        frame(&mut app, &ctx, vec![]);
+        for name in ["a.txt", "b.png", "c.txt"] {
+            frame(&mut app, &ctx, vec![key(next, Modifiers::NONE)]);
+            assert_eq!(app.browser.selection(), vec![root.join(name)]);
+            assert!(app.viewing().is_none());
+        }
+        frame(&mut app, &ctx, vec![key(previous, Modifiers::SHIFT)]);
+        assert_eq!(app.browser.selected.len(), 2);
+        tap(&mut app, &ctx, Key::Space);
+        assert!(app.viewing().is_none());
+        frame(&mut app, &ctx, vec![key(previous, Modifiers::NONE)]);
+        tap(&mut app, &ctx, Key::Space);
+        assert_eq!(app.viewing(), Some(root.join("a.txt").as_path()));
+    }
+}
+
+#[test]
+fn sibling_switch_keeps_find_and_folder_results() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    fs::write(root.join("a.txt"), "needle").unwrap();
+    fs::write(root.join("b.txt"), "needle needle").unwrap();
+    fs::write(root.join("c.bin"), [0, 1]).unwrap();
+    image::RgbImage::new(4, 2).save(root.join("d.png")).unwrap();
+    let (ctx, mut app) = make_app(root);
+    app.find_in_files();
+    frame(&mut app, &ctx, vec![]);
+    frame(&mut app, &ctx, vec![Event::Text("needle".into())]);
+    let replacement = pane_label(&mut app, &ctx, "Replace with");
+    click(&mut app, &ctx, replacement);
+    frame(&mut app, &ctx, vec![Event::Text("thread".into())]);
+    let search = pane_label(&mut app, &ctx, "Search folder");
+    click(&mut app, &ctx, search);
+    let result = pane_label(&mut app, &ctx, "a.txt");
+    click(&mut app, &ctx, result);
+    pane_label(&mut app, &ctx, "1 of 1");
+    for name in ["b.txt", "d.png", "b.txt"] {
+        let pos = tree_pos(&mut app, &ctx, name);
+        click(&mut app, &ctx, pos);
+        assert_eq!(app.viewing(), Some(root.join(name).as_path()));
+        if name == "b.txt" {
+            pane_label(&mut app, &ctx, "1 of 2");
+            pane_label(&mut app, &ctx, "thread");
+        } else {
+            pane_label(&mut app, &ctx, "4 × 2 px");
+        }
+        let pos = tree_pos(&mut app, &ctx, "c.bin");
+        click(&mut app, &ctx, pos);
+        pane_label(&mut app, &ctx, "Cannot preview c.bin");
+        assert_eq!(app.viewing(), Some(root.join(name).as_path()));
+        assert_eq!(app.browser.selection(), vec![root.join(name)]);
+    }
+    tap(&mut app, &ctx, Key::Escape);
+    pane_label(&mut app, &ctx, "3 matches in 2 files");
+    let result = pane_label(&mut app, &ctx, "b.txt");
+    click(&mut app, &ctx, result);
+    let image = tree_pos(&mut app, &ctx, "d.png");
+    click(&mut app, &ctx, image);
+    pane_label(&mut app, &ctx, "4 × 2 px");
+    tap(&mut app, &ctx, Key::Escape);
+    pane_label(&mut app, &ctx, "3 matches in 2 files");
+    pane_label(&mut app, &ctx, "thread");
+}
+
+#[cfg(windows)]
+#[test]
+fn typed_folder_case_does_not_duplicate_tree_branches() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir_all(root.join("MixedCase/Étage")).unwrap();
+    let typed = root.join("mixedcase/étage");
+    if !typed.is_dir() {
+        return; // A case-sensitive volume has no such alias.
+    }
+    fs::write(typed.join("notes.txt"), "test").unwrap();
+    let (ctx, mut app) = make_app(root);
+    tree_labels(&mut app, &ctx);
+    app.submit_address(&ctx, typed.to_str().unwrap());
+    ready(&mut app);
+    assert!(app.error.is_none());
+    app.browser.select(0, false, false);
+    app.view_selected();
+    tree_labels(&mut app, &ctx);
+    for parent in [root, typed.parent().unwrap()] {
+        let children = app.tree.rows.iter().filter(|row| {
+            matches!(&row.node, crate::tree::Node::Folder(path) if path.parent() == Some(parent))
+        });
+        assert_eq!(children.count(), 1);
+    }
+    assert_eq!(tree_files(&app), ["notes.txt"]);
+}
+
+#[test]
+fn gui_theme_previews_and_file_icons_follow_the_view() {
+    let dir = tempdir().unwrap();
+    fs::write(dir.path().join("main.RS"), "fn main() {}").unwrap();
+    let (ctx, mut app) = make_app(dir.path());
+    let draw = |app: &mut Explorer| {
+        ctx.run(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1120., 720.))),
+                ..Default::default()
+            },
+            |ctx| app.draw(ctx),
+        )
+    };
+    click(&mut app, &ctx, pos2(80., 690.));
+    let popup = draw(&mut app);
+    for name in ["File icon theme", "Xplr", "Paper", "Labels", "Ink"] {
+        assert!(
+            popup
+                .shapes
+                .iter()
+                .any(|shape| matches!(&shape.shape, Shape::Text(t) if t.galley.text() == name)),
+            "Missing {name}"
+        );
+    }
+    frame(&mut app, &ctx, vec![key(Key::Escape, Modifiers::NONE)]);
+    app.icon_theme = ui::IconTheme::Labels;
+    let has_icon = |app: &mut Explorer, size: f32| {
+        draw(app).shapes.iter().any(|shape| {
+            matches!(&shape.shape,
+            Shape::Text(t) if t.galley.text() == "RS" &&
+                t.galley.job.sections[0].format.font_id.size == size * 0.55)
+        })
+    };
+    assert!(has_icon(&mut app, 24.));
+    app.classic = true;
+    assert!(has_icon(&mut app, 19.));
+    app.grid = true;
+    assert!(has_icon(&mut app, 50.));
+    app.browser.select(0, false, false);
+    app.edit();
+    tree_pos(&mut app, &ctx, "main.RS");
+    assert!(has_icon(&mut app, 18.));
+}
+
+#[test]
+fn failed_navigation_does_not_change_history() {
+    let dir = tempdir().unwrap();
+    let (ctx, mut app) = make_app(dir.path());
+    app.visit(&ctx, dir.path().join("missing"));
+    ready(&mut app);
+    assert!(app.error.is_some());
+    assert_eq!(app.browser.folder, dir.path());
+    assert!(app.browser.back.is_empty());
+}
+
+#[test]
+fn gui_click_keyboard_editor_and_grid() {
+    let dir = tempdir().unwrap();
+    fs::write(dir.path().join("notes.txt"), "one two").unwrap();
+    let (ctx, mut app) = make_app(dir.path());
+    click(&mut app, &ctx, pos2(318., 180.));
+    assert_eq!(app.browser.selected.len(), 1);
+    frame(
+        &mut app,
+        &ctx,
+        vec![Event::Key {
+            key: Key::F4,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        }],
+    );
+    assert!(app.editor.is_some());
+    frame(&mut app, &ctx, vec![]);
+    app.editor = None;
+    app.classic = true;
+    app.grid = true;
+
+    frame(&mut app, &ctx, vec![]);
+    assert!(app.columns > 1);
+}
+
+#[test]
+fn gui_image_selection_opens_preview() {
+    let dir = tempdir().unwrap();
+    image::RgbImage::new(64, 48)
+        .save(dir.path().join("preview.png"))
+        .unwrap();
+    let (ctx, mut app) = make_app(dir.path());
+    click(&mut app, &ctx, pos2(312., 180.));
+    frame(&mut app, &ctx, vec![]);
+    assert_eq!(app.image, Some(dir.path().join("preview.png")));
+    let start = Instant::now();
+    loop {
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1120., 720.))),
+            ..Default::default()
+        };
+        let output = ctx.run(input, |ctx| app.draw(ctx));
+        if output.shapes.iter().any(
+            |s| matches!(&s.shape,Shape::Text(t) if t.galley.text()=="64 × 48 px" && t.pos.x>240.),
+        ) {
+            assert!(output.shapes.iter().any(
+                |s| matches!(&s.shape,Shape::Mesh(mesh) if mesh.texture_id!=TextureId::default())
+            ));
+            break;
+        }
+        assert!(start.elapsed() < Duration::from_secs(5));
+        thread::sleep(Duration::from_millis(5));
+    }
+    frame(&mut app, &ctx, vec![key(Key::Escape, Modifiers::NONE)]);
+    tree_labels(&mut app, &ctx);
+    assert!(app.image.is_none() && tree_files(&app).is_empty());
+}
+
+fn tree_labels(app: &mut Explorer, ctx: &Context) -> Vec<(String, Pos2)> {
+    let start = Instant::now();
+    loop {
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1120., 720.))),
+            ..Default::default()
+        };
+        let output = ctx.run(input, |ctx| app.draw(ctx));
+        if !app.busy() && !app.tree.loading() {
+            return output
+                .shapes
+                .into_iter()
+                .filter_map(|shape| match shape.shape {
+                    Shape::Text(t) if t.pos.x < 238. && shape.clip_rect.contains(t.pos) => {
+                        Some((t.galley.text().to_string(), t.pos + vec2(4., 7.)))
+                    }
+                    _ => None,
+                })
+                .collect();
+        }
+        assert!(start.elapsed() < Duration::from_secs(10));
+        thread::sleep(Duration::from_millis(3));
+    }
+}
+
+fn tree_pos(app: &mut Explorer, ctx: &Context, name: &str) -> Pos2 {
+    let labels = tree_labels(app, ctx);
+    labels
+        .iter()
+        .find(|(s, _)| s == name)
+        .unwrap_or_else(|| panic!("Missing {name} in tree"))
+        .1
+}
+
+fn tree_files(app: &Explorer) -> Vec<&str> {
+    app.tree
+        .rows
+        .iter()
+        .filter_map(|r| match r.node {
+            crate::tree::Node::File(i) => Some(app.browser.entries[i].name.as_str()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn root_and_optional_shortcuts() {
+    let root = crate::platform::root();
+    let (ctx, mut app) = make_app(&root);
+    let name = if cfg!(windows) { "This PC" } else { "/" };
+    let labels = tree_labels(&mut app, &ctx);
+    assert!(labels.iter().any(|(s, _)| s == name));
+    assert!(!labels.iter().any(|(s, _)| s == "QUICK ACCESS"));
+    assert!(tree_files(&app).is_empty());
+    assert!(app.browser.parent().is_none());
+    app.quick_access = true;
+    assert!(
+        tree_labels(&mut app, &ctx)
+            .iter()
+            .any(|(s, _)| s == "QUICK ACCESS")
+    );
+    if cfg!(windows) {
+        assert!(
+            app.browser
+                .entries
+                .iter()
+                .all(|e| e.folder && e.path.parent().is_none() && !e.kind.is_empty())
+        );
+        assert!(Change::NewFolder("blocked".into()).apply(&root).is_err());
+    }
+}
+
+#[test]
+fn tree_expands_independently_and_folder_click_navigates() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir_all(root.join("nested/deeper")).unwrap();
+    fs::write(root.join("nested/child.txt"), "abc").unwrap();
+    let (ctx, mut app) = make_app(root);
+    let folder = tree_pos(&mut app, &ctx, "nested");
+    assert!(!app.tree.expanded(&root.join("nested")));
+    click(&mut app, &ctx, folder - vec2(44., 0.));
+    tree_labels(&mut app, &ctx);
+    assert!(app.tree.expanded(&root.join("nested")));
+    assert_eq!(app.browser.folder, root);
+    assert!(
+        app.tree
+            .rows
+            .iter()
+            .any(|r| matches!(&r.node,crate::tree::Node::Folder(p) if p.ends_with("deeper")))
+    );
+    assert!(tree_files(&app).is_empty());
+    let folder = tree_pos(&mut app, &ctx, "nested");
+    click(&mut app, &ctx, folder);
+    tree_labels(&mut app, &ctx);
+    assert_eq!(app.browser.folder, root.join("nested"));
+    assert!(app.browser.entries.iter().any(|e| e.name == "child.txt"));
+    assert!(tree_files(&app).is_empty());
+}
+
+#[test]
+fn preview_shows_all_siblings_only_while_viewing() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir(root.join("nested")).unwrap();
+    for name in ["alpha.txt", "beta.txt", ".hidden", "nested/child.txt"] {
+        fs::write(root.join(name), "abc").unwrap();
+    }
+    for classic in [false, true] {
+        let (ctx, mut app) = make_app(root);
+        app.classic = classic;
+        app.browser.query = "alpha".into();
+        app.browser.filter();
+        tree_labels(&mut app, &ctx);
+        assert!(tree_files(&app).is_empty());
+        click(&mut app, &ctx, pos2(325., 184.));
+        tree_labels(&mut app, &ctx);
+        assert!(app.editor.is_some());
+        assert_eq!(tree_files(&app), ["alpha.txt", "beta.txt"]);
+        app.browser.show_hidden = true;
+        tree_labels(&mut app, &ctx);
+        assert_eq!(tree_files(&app), [".hidden", "alpha.txt", "beta.txt"]);
+        let beta = tree_pos(&mut app, &ctx, "beta.txt");
+        click(&mut app, &ctx, beta);
+        assert_eq!(app.viewing(), Some(root.join("beta.txt").as_path()));
+        frame(&mut app, &ctx, vec![key(Key::Escape, Modifiers::NONE)]);
+        tree_labels(&mut app, &ctx);
+        assert!(tree_files(&app).is_empty());
+        assert_eq!(app.browser.query, "alpha");
+    }
+}
+
+#[test]
+fn tree_follows_a_selection_beyond_the_first_page() {
+    let dir = tempdir().unwrap();
+    for i in 0..50 {
+        fs::write(dir.path().join(format!("pic{i:02}.png")), []).unwrap();
+    }
+    let (ctx, mut app) = make_app(dir.path());
+    app.browser.select(49, false, false);
+    app.view_selected();
+    let labels = tree_labels(&mut app, &ctx);
+    assert!(labels.iter().any(|(s, _)| s == "pic49.png"));
+    assert!(!labels.iter().any(|(s, _)| s == "pic00.png"));
+    let file = tree_pos(&mut app, &ctx, "pic48.png");
+    click(&mut app, &ctx, file);
+    assert_eq!(
+        app.image.as_deref(),
+        Some(dir.path().join("pic48.png").as_path())
+    );
+}
+
+#[test]
+fn editor_tree_switches_files_and_protects_edits() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    fs::write(root.join("a.txt"), "original").unwrap();
+    fs::write(root.join("b.txt"), "second").unwrap();
+    image::RgbImage::new(32, 32)
+        .save(root.join("c.png"))
+        .unwrap();
+    let (ctx, mut app) = make_app(root);
+    app.browser.select(0, false, false);
+    app.edit();
+    let b = tree_pos(&mut app, &ctx, "b.txt");
+    click(&mut app, &ctx, b);
+    assert_eq!(app.browser.selection(), vec![root.join("b.txt")]);
+    click(&mut app, &ctx, pos2(390., 204.));
+    frame(&mut app, &ctx, vec![Event::Text(" edit".into())]);
+    let a = tree_pos(&mut app, &ctx, "a.txt");
+    click(&mut app, &ctx, a);
+    assert_eq!(app.browser.selection(), vec![root.join("b.txt")]);
+    app.visit(&ctx, root.parent().unwrap().into());
+    assert!(!app.busy());
+    assert_eq!(app.viewing(), Some(root.join("b.txt").as_path()));
+    frame(&mut app, &ctx, vec![key(Key::S, Modifiers::COMMAND)]);
+    assert!(
+        fs::read_to_string(root.join("b.txt"))
+            .unwrap()
+            .contains(" edit")
+    );
+    assert_eq!(fs::read_to_string(root.join("a.txt")).unwrap(), "original");
+    let c = tree_pos(&mut app, &ctx, "c.png");
+    click(&mut app, &ctx, c);
+    assert_eq!(app.image.as_deref(), Some(root.join("c.png").as_path()));
+    assert!(
+        app.editor
+            .as_ref()
+            .and_then(|e| e.document_path())
+            .is_none()
+    );
+    assert_eq!(app.browser.selection(), vec![root.join("c.png")]);
+    let a = tree_pos(&mut app, &ctx, "a.txt");
+    click(&mut app, &ctx, a);
+    assert!(app.image.is_none() && app.editor.is_some());
+}
+
+#[test]
+fn rotated_copy_keeps_source_and_refuses_overwrite() {
+    let dir = tempdir().unwrap();
+    let file = dir.path().join("landscape.png");
+    image::RgbImage::new(40, 20).save(&file).unwrap();
+    let decoded = preview::decode(&file).unwrap();
+    let copy = preview::save_copy(&file, &decoded.source, 1).unwrap();
+    assert_eq!(image::image_dimensions(&file).unwrap(), (40, 20));
+    assert_eq!(image::image_dimensions(&copy).unwrap(), (20, 40));
+    assert!(preview::save_copy(&file, &decoded.source, 2).is_err());
+    assert_eq!(image::image_dimensions(&copy).unwrap(), (20, 40));
+}
+
+#[test]
+fn png_export_uses_full_resolution_preview_after_external_change() {
+    let dir = tempdir().unwrap();
+    let file = dir.path().join("demo.png");
+    let mut original = image::RgbImage::new(1920, 48);
+    original.put_pixel(0, 0, image::Rgb([255, 0, 0]));
+    original.save(&file).unwrap();
+    let (ctx, mut app) = make_app(dir.path());
+    app.browser.select(0, false, false);
+    tap(&mut app, &ctx, Key::Space);
+    let rotate = pane_label(&mut app, &ctx, "Rotate right");
+    click(&mut app, &ctx, rotate);
+    image::RgbImage::new(25, 25).save(&file).unwrap();
+    let save = pane_label(&mut app, &ctx, "Save PNG copy");
+    click(&mut app, &ctx, save);
+    pane_label(&mut app, &ctx, "Saved ");
+    ready(&mut app);
+    let copy = image::open(dir.path().join("demo - Edited.png"))
+        .unwrap()
+        .into_rgb8();
+    assert_eq!(copy.dimensions(), (48, 1920));
+    assert_eq!(copy.get_pixel(47, 0), original.get_pixel(0, 0));
+    assert_eq!(image::image_dimensions(&file).unwrap(), (25, 25));
+}
