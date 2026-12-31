@@ -1,5 +1,5 @@
 // editor.rs ------------------------------------------------------------------------------------------------------
-use crate::search::{self, Query, Results};
+use crate::search::{self, PreviewRow, Query, Results};
 use crate::ui::style::{BLUE, BORDER, MUTED, PALE, WHITE};
 use eframe::egui::*;
 use egui_phosphor::regular as ic;
@@ -22,6 +22,8 @@ struct Document {
     _path: PathBuf,
     _original: String,
     _text: String,
+    _pattern: Option<regex::Regex>,
+    // egui positions count characters, while regex matches use byte offsets.
     _matches: Vec<Range<usize>>,
     _current: usize,
     _reveal: bool,
@@ -34,35 +36,70 @@ impl Document {
             _path: path.into(),
             _text: original.clone(),
             _original: original,
+            _pattern: None,
             _matches: vec![],
             _current: 0,
             _reveal: false,
         })
     }
 
+    // Stage CRLF normalization so a failed write leaves the user's buffer intact.
     fn save(&mut self) -> io::Result<()> {
         if self._original == self._text {
             return Ok(());
         }
-        if self._original.contains("\r\n") && !self._original.replace("\r\n", "").contains('\n') {
-            self._text = self._text.replace("\r\n", "\n").replace('\n', "\r\n");
+        let mut normalized = String::new();
+        let mut start = 0;
+        if self._original.contains("\r\n")
+            && !self._original.split("\r\n").any(|part| part.contains('\n'))
+        {
+            for (end, _) in self._text.match_indices('\n') {
+                if !self._text[..end].ends_with('\r') {
+                    normalized.push_str(&self._text[start..end]);
+                    normalized.push_str("\r\n");
+                    start = end + 1;
+                }
+            }
         }
-        search::save(&self._path, &self._original, &self._text)?;
+        if start > 0 {
+            normalized.push_str(&self._text[start..]);
+            search::save(&self._path, &self._original, &normalized)?;
+            self._text = normalized;
+            self.rescan();
+        } else {
+            search::save(&self._path, &self._original, &self._text)?;
+        }
         self._original.clone_from(&self._text);
         Ok(())
     }
 
+    // Only a new query or document needs a fresh expression.
     fn find(&mut self, query: &Query) -> Result<(), String> {
         self._current = 0;
+        self._pattern = None;
         self._matches.clear();
         if !query.find.is_empty() {
-            self._matches = query
-                .compile()?
-                .find_iter(&self._text)
-                .map(|m| m.range())
-                .collect();
+            self._pattern = Some(query.compile()?);
+            self.rescan();
         }
         Ok(())
+    }
+
+    // Convert each gap and match once, then reuse the positions on every frame.
+    fn rescan(&mut self) {
+        self._matches.clear();
+        let Some(pattern) = &self._pattern else {
+            return;
+        };
+        let mut byte = 0;
+        let mut character = 0;
+        for hit in pattern.find_iter(&self._text) {
+            let start = character + self._text[byte..hit.start()].chars().count();
+            character = start + hit.as_str().chars().count();
+            byte = hit.end();
+            self._matches.push(start..character);
+        }
+        self._current = self._current.min(self._matches.len().saturating_sub(1));
     }
 
     fn body(&mut self, ui: &mut Ui) -> bool {
@@ -113,13 +150,12 @@ impl Document {
                     .vline(origin.x - 10., clip.y_range(), Stroke::new(1_f32, BORDER));
                 if output.response.changed() {
                     changed = true;
-                    self._matches.clear();
                     self._current = 0;
+                    self.rescan();
                 }
                 if let Some(range) = self._matches.get(self._current) {
-                    let from = text::CCursor::new(self._text[..range.start].chars().count());
-                    let to =
-                        text::CCursor::new(from.index + self._text[range.clone()].chars().count());
+                    let from = text::CCursor::new(range.start);
+                    let to = text::CCursor::new(range.end);
                     let position = |cursor| {
                         output
                             .galley
@@ -156,6 +192,14 @@ enum Outcome {
     Replaced(String),
 }
 
+/// Action to resume if the user accepts the editor dialog.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Confirmation {
+    Replace,
+    Back,
+    Close,
+}
+
 /// Owns the active document, search query, background worker channel and dialog flags.
 #[derive(Default)]
 pub struct Editor {
@@ -170,8 +214,7 @@ pub struct Editor {
     _pending: Option<Receiver<Outcome>>,
     _cancel: Arc<AtomicBool>,
     _replacing: bool,
-    _confirm: bool,
-    _discard: bool,
+    _confirm: Option<Confirmation>,
 }
 
 impl Editor {
@@ -180,7 +223,7 @@ impl Editor {
     }
 
     pub fn can_leave(&mut self) -> bool {
-        if self._replacing || self._discard || self._confirm {
+        if self._replacing || self._confirm.is_some() {
             return false;
         }
         if self._doc.as_ref().is_some_and(|d| d._text != d._original) {
@@ -286,17 +329,17 @@ impl Editor {
 
     fn save(&mut self) {
         if let Some(doc) = &mut self._doc {
-            self._note = match doc.save() {
-                Ok(()) => "Saved".into(),
-                Err(e) => format!("Could not save. {e}"),
-            };
-            let _ = doc.find(&self._query);
+            if let Err(e) = doc.save() {
+                self._note = format!("Could not save. {e}");
+                return;
+            }
+            self._note = "Saved".into();
             self._results = None;
         }
     }
 
     fn find_bar(&mut self, ui: &mut Ui) {
-        let previous = self._query.clone();
+        let mut changed = false;
         let mut run = false;
         let mut step = 0isize;
         let mut replace = false;
@@ -315,12 +358,19 @@ impl Editor {
                 self._focus = false;
             }
             run = search.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-            ui.toggle_value(&mut self._query.case, "Aa")
-                .on_hover_text("Match case");
-            ui.toggle_value(&mut self._query.whole, "Word")
-                .on_hover_text("Whole words");
-            ui.toggle_value(&mut self._query.regex, ".*")
-                .on_hover_text("Regular expression");
+            changed = search.changed();
+            changed |= ui
+                .toggle_value(&mut self._query.case, "Aa")
+                .on_hover_text("Match case")
+                .changed();
+            changed |= ui
+                .toggle_value(&mut self._query.whole, "Word")
+                .on_hover_text("Whole words")
+                .changed();
+            changed |= ui
+                .toggle_value(&mut self._query.regex, ".*")
+                .on_hover_text("Regular expression")
+                .changed();
             if let Some(doc) = &self._doc {
                 if ui.button(ic::ARROW_UP).on_hover_text("Previous").clicked() {
                     step = -1;
@@ -363,27 +413,26 @@ impl Editor {
                     ._results
                     .as_ref()
                     .is_some_and(|r| !r.limited && r.files.iter().any(|f| f.included))
-                    && previous == self._query;
+                    && !changed;
                 if ui
                     .add_enabled(enabled, Button::new("Replace in selected files…"))
                     .clicked()
                 {
-                    self._confirm = true;
+                    self._confirm = Some(Confirmation::Replace);
                 }
             }
         });
-        if previous != self._query {
+        if changed {
             self._note.clear();
             self._results = None;
         }
         if let Some(doc) = &mut self._doc {
-            if previous != self._query || (doc._matches.is_empty() && (step != 0 || replace || all))
-            {
+            if changed {
                 if let Err(e) = doc.find(&self._query) {
                     self._note = e;
                 }
                 doc._reveal = true;
-            } else if step != 0 {
+            } else if step != 0 && !doc._matches.is_empty() {
                 doc._current =
                     (doc._current as isize + step).rem_euclid(doc._matches.len() as isize) as usize;
                 doc._reveal = true;
@@ -399,8 +448,7 @@ impl Editor {
                 ) {
                     Ok(text) => {
                         doc._text = text;
-                        let _ = doc.find(&self._query);
-                        doc._current = current.min(doc._matches.len().saturating_sub(1));
+                        doc.rescan();
                         doc._reveal = true;
                         self._note = format!("{n} replacements. Save to write changes.");
                     }
@@ -412,6 +460,7 @@ impl Editor {
         }
     }
 
+    // Draw only the headings and excerpts visible in the scroll area.
     fn result_list(&mut self, ui: &mut Ui) {
         let Some(results) = &mut self._results else {
             if self._pending.is_none() {
@@ -420,10 +469,16 @@ impl Editor {
             }
             return;
         };
-        let hits: usize = results.files.iter().map(|f| f.matches.len()).sum();
+        let files = results.files.len();
         ui.strong(format!(
-            "{hits} matches in {} files   ·   {} skipped",
-            results.files.len(),
+            "{} {} in {files} {}   ·   {} skipped",
+            results.hits,
+            if results.hits == 1 {
+                "match"
+            } else {
+                "matches"
+            },
+            if files == 1 { "file" } else { "files" },
             results.skipped
         ));
         if results.limited {
@@ -434,66 +489,44 @@ impl Editor {
         }
         let mut open = None;
         let root = self._root.as_ref().unwrap();
-        ScrollArea::vertical().show(ui, |ui| {
-            for (index, file) in results.files.iter_mut().enumerate() {
-                ui.separator();
-                let name = file.path.strip_prefix(root).unwrap_or(&file.path);
-                ui.horizontal(|ui| {
-                    ui.checkbox(&mut file.included, "");
-                    if ui
-                        .link(format!("{}    ({})", name.display(), file.matches.len()))
-                        .clicked()
-                    {
-                        open = Some((index, 0));
+        let height = ui.spacing().interact_size.y;
+        ScrollArea::vertical().show_rows(ui, height, results.rows.len(), |ui, rows| {
+            ui.style_mut().wrap_mode = Some(TextWrapMode::Truncate);
+            for row in &results.rows[rows] {
+                ui.horizontal(|ui| match row {
+                    PreviewRow::File(index) => {
+                        let file = &mut results.files[*index as usize];
+                        let name = file.path.strip_prefix(root).unwrap_or(&file.path);
+                        ui.checkbox(&mut file.included, "");
+                        if ui
+                            .link(format!("{}    ({})", name.display(), file.hits))
+                            .clicked()
+                        {
+                            open = Some((*index, 0));
+                        }
+                    }
+                    PreviewRow::Match {
+                        file,
+                        index,
+                        line,
+                        range,
+                    } => {
+                        let text = &results.files[*file as usize].original;
+                        let job = excerpt(text, range, *line);
+                        if ui
+                            .add(Label::new(job).truncate().sense(Sense::click()))
+                            .on_hover_cursor(CursorIcon::PointingHand)
+                            .clicked()
+                        {
+                            open = Some((*file, *index));
+                        }
                     }
                 });
-                for (n, m) in file.matches.iter().take(3).enumerate() {
-                    let before = &file.original[..m.start];
-                    let line = before.bytes().filter(|b| *b == b'\n').count() + 1;
-                    let prefix = before.rsplit('\n').next().unwrap_or_default();
-                    let left: String = prefix
-                        .chars()
-                        .rev()
-                        .take(48)
-                        .collect::<String>()
-                        .chars()
-                        .rev()
-                        .collect();
-                    let right: String = file.original[m.end..]
-                        .chars()
-                        .take_while(|c| *c != '\n')
-                        .take(70)
-                        .collect();
-                    let hit: String = file.original[m.clone()].chars().take(60).collect();
-                    let mut job = text::LayoutJob::default();
-                    let font = FontId::monospace(13.);
-                    job.append(
-                        &format!("    {line:>4}   {left}"),
-                        0.,
-                        TextFormat::simple(font.clone(), Color32::DARK_GRAY),
-                    );
-                    job.append(
-                        &hit,
-                        0.,
-                        TextFormat {
-                            background: Color32::from_rgb(255, 228, 157),
-                            ..TextFormat::simple(font.clone(), Color32::BLACK)
-                        },
-                    );
-                    job.append(&right, 0., TextFormat::simple(font, Color32::DARK_GRAY));
-                    if ui
-                        .add(Label::new(job).truncate().sense(Sense::click()))
-                        .on_hover_cursor(CursorIcon::PointingHand)
-                        .clicked()
-                    {
-                        open = Some((index, n));
-                    }
-                }
             }
         });
         if let Some((i, n)) = open {
-            let path = results.files[i].path.clone();
-            if let Err(e) = self.open_document(&path, n) {
+            let path = results.files[i as usize].path.clone();
+            if let Err(e) = self.open_document(&path, n as usize) {
                 self._note = e.to_string();
             }
         }
@@ -506,9 +539,11 @@ impl Editor {
         let closing = ctx.input(|i| i.viewport().close_requested());
         if closing && (dirty || self._replacing) {
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
-            self._discard = dirty;
+            if dirty {
+                self._confirm = Some(Confirmation::Close);
+            }
         }
-        if !self._confirm && !self._discard && self._pending.is_none() {
+        if self._confirm.is_none() && self._pending.is_none() {
             if ctx
                 .input(|i| i.modifiers.command && (i.key_pressed(Key::F) || i.key_pressed(Key::H)))
             {
@@ -517,7 +552,7 @@ impl Editor {
             if ctx.input(|i| i.modifiers.command && i.key_pressed(Key::S)) {
                 self.save();
             }
-            back = ctx.input(|i| i.key_pressed(Key::Escape));
+            back = ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
         }
         CentralPanel::default()
             .frame(Frame::new().inner_margin(18).fill(Color32::WHITE))
@@ -530,7 +565,7 @@ impl Editor {
                     .noninteractive
                     .bg_stroke
                     .color = BORDER;
-                if self._confirm || self._discard {
+                if self._confirm.is_some() {
                     ui.disable();
                 }
                 ui.horizontal(|ui| {
@@ -578,52 +613,55 @@ impl Editor {
                 }
                 ui.separator();
                 if let Some(doc) = &mut self._doc {
-                    if doc.body(ui) {
+                    if doc.body(ui) && (doc._pattern.is_some() || self._query.find.is_empty()) {
                         self._note.clear();
-                        if let Err(e) = doc.find(&self._query) {
-                            self._note = e;
-                        }
                     }
                 } else {
                     self.result_list(ui);
                 }
             });
         if back && self._doc.as_ref().is_some_and(|d| d._text != d._original) {
-            self._discard = true;
+            self._confirm = Some(Confirmation::Back);
             back = false;
         }
-        if self._confirm || self._discard {
+        if let Some(action) = self._confirm {
             let mut accept = false;
             let mut cancel = false;
             let modal = Modal::new(Id::new("editor-confirm")).show(ctx, |ui| {
                 ui.set_width(380.);
-                if self._discard {
+                if action != Confirmation::Replace {
                     ui.heading("Discard unsaved edits?");
-                    ui.label("Go back without saving this file?");
+                    ui.label(if action == Confirmation::Close {
+                        "Close Xplr without saving this file?"
+                    } else {
+                        "Go back without saving this file?"
+                    });
                 } else {
                     let files = &self._results.as_ref().unwrap().files;
                     let selected = files.iter().filter(|f| f.included);
-                    let hits: usize = selected.clone().map(|f| f.matches.len()).sum();
+                    let hits: u32 = selected.clone().map(|f| f.hits).sum();
                     ui.heading(format!("Replace {hits} matches in {} files?", selected.count()));
                     ui.label(format!("Find “{}” and replace with “{}”.", self._query.find, self._replace));
                     ui.label("This writes to disk immediately. Files changed since the search will be skipped.");
                 }
                 ui.horizontal(|ui| {
                     cancel = ui.button("Cancel").clicked();
-                    let action = if self._discard { "Discard" } else { "Replace files" };
-                    accept = ui.button(action).clicked();
+                    let label = if action == Confirmation::Replace { "Replace files" } else { "Discard" };
+                    accept = ui.button(label).clicked();
                 });
             });
-            if accept {
-                if self._discard {
-                    back = true;
-                } else {
-                    self.run_replace(ctx);
-                }
-            }
             if accept || cancel || modal.should_close() {
-                self._confirm = false;
-                self._discard = false;
+                self._confirm = None;
+            }
+            if accept {
+                match action {
+                    Confirmation::Replace => self.run_replace(ctx),
+                    Confirmation::Back => back = true,
+                    Confirmation::Close => {
+                        ctx.send_viewport_cmd(ViewportCommand::Close);
+                        return true;
+                    }
+                }
             }
         }
         if back && self._doc.is_some() && self.in_folder_search() {
@@ -635,6 +673,90 @@ impl Editor {
         }
         back
     }
+}
+
+// Bound the context by characters so long lines and multibyte text stay cheap to display.
+fn excerpt(text: &str, range: &Range<usize>, line: u32) -> text::LayoutJob {
+    let start = text[..range.start]
+        .char_indices()
+        .rev()
+        .take(48)
+        .take_while(|&(_, ch)| ch != '\n')
+        .last()
+        .map_or(range.start, |(i, _)| i);
+    let left = &text[start..range.start];
+    let hit = &text[range.clone()];
+    let right = &text[range.end..];
+    let hit = &hit[..hit.char_indices().nth(60).map_or(hit.len(), |(i, _)| i)];
+    let right = &right[..right.char_indices().nth(70).map_or(right.len(), |(i, _)| i)];
+    let right = right.split('\n').next().unwrap_or_default();
+    let mut job = text::LayoutJob {
+        break_on_newline: false,
+        ..Default::default()
+    };
+    let font = FontId::monospace(13.);
+    let context = TextFormat::simple(font.clone(), Color32::DARK_GRAY);
+    job.append(&format!("    {line:>4}   {left}"), 0., context.clone());
+    job.append(
+        hit,
+        0.,
+        TextFormat {
+            background: Color32::from_rgb(255, 228, 157),
+            ..TextFormat::simple(font, Color32::BLACK)
+        },
+    );
+    job.append(right, 0., context);
+    job
+}
+
+// The cursor uses Unicode character positions even after edits and query changes.
+#[test]
+fn rescanning_unicode_keeps_character_positions() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("text.txt");
+    std::fs::write(&path, "🍒é / é").unwrap();
+    let mut doc = Document::open(&path).unwrap();
+    let mut query = Query {
+        find: "é".into(),
+        ..Default::default()
+    };
+    doc.find(&query).unwrap();
+    assert_eq!(doc._matches, [1..2, 5..6]);
+    doc._current = 1;
+    doc._text = "中é".into();
+    doc.rescan();
+    assert_eq!(doc._current, 0);
+    assert_eq!(doc._matches.first(), Some(&(1..2)));
+    query.regex = true;
+    query.find = "[".into();
+    assert!(doc.find(&query).is_err());
+    doc.rescan();
+    assert!(doc._matches.is_empty());
+}
+
+// Save failures leave the exact unsaved text and original snapshot available for retry.
+#[test]
+fn failed_save_preserves_line_endings_and_search_results() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("draft.txt");
+    std::fs::write(&path, "first\r\nsecond").unwrap();
+    let mut editor = Editor::open(&path).unwrap();
+    editor._results = Some(Results::default());
+    editor._doc.as_mut().unwrap()._text = "first\r\nsecond\nthird".into();
+    std::fs::write(&path, "external").unwrap();
+    editor.save();
+    let doc = editor._doc.as_ref().unwrap();
+    assert_eq!(doc._text, "first\r\nsecond\nthird");
+    assert_eq!(doc._original, "first\r\nsecond");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "external");
+    assert!(editor._results.is_some());
+    std::fs::write(&path, "first\r\nsecond").unwrap();
+    editor.save();
+    assert!(editor._results.is_none());
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        "first\r\nsecond\r\nthird"
+    );
 }
 
 //-------------------------------------------------------------------------------------------------

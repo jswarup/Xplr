@@ -86,7 +86,9 @@ fn history_filter_multi_selection_and_sort() {
         fs::write(root.join(name), data).unwrap();
     }
     let mut browser = Browser::new(root.into());
-    browser.loaded(root.into(), Travel::Refresh, files::list(root).unwrap());
+    browser
+        .loaded(root.into(), Travel::Refresh, files::list(root).unwrap())
+        .unwrap();
     assert_eq!(browser.visible_len(), 3);
     assert!(browser.entry(0).folder);
     browser.select(1, false, false);
@@ -99,13 +101,84 @@ fn history_filter_multi_selection_and_sort() {
     browser.filter();
     assert_eq!(browser.visible_len(), 1);
     assert!(!browser.has_selection());
-    browser.loaded(root.join("sub"), Travel::Visit, vec![]);
-    browser.loaded(root.into(), Travel::Back, files::list(root).unwrap());
+    browser
+        .loaded(root.join("sub"), Travel::Visit, vec![])
+        .unwrap();
+    browser
+        .loaded(root.into(), Travel::Back, files::list(root).unwrap())
+        .unwrap();
     assert_eq!(browser.forward(), &[root.join("sub")]);
     assert!(browser.query().is_empty());
     browser.set_show_hidden(true);
     browser.filter();
     assert_eq!(browser.visible_len(), 4);
+}
+
+// The cursor and Shift anchor follow the same files through reordering and refresh.
+#[test]
+fn range_selection_keeps_both_endpoints() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    for name in ["a", "b", "c", "d"] {
+        fs::write(root.join(name), "").unwrap();
+    }
+    let (ctx, mut app) = make_app(root);
+    app.browser.select(1, false, false);
+    app.browser.step(1, true);
+    app.browser.sort_by(Sort::Name);
+    app.browser.step(-1, true);
+    assert_eq!(
+        app.browser.selection(),
+        [root.join("d"), root.join("c"), root.join("b")]
+    );
+    app.browser.step(1, true);
+    fs::write(root.join("e"), "").unwrap();
+    app.refresh(&ctx);
+    ready(&mut app);
+    app.browser.step(1, true);
+    assert_eq!(app.browser.selection(), [root.join("b")]);
+}
+
+// Narrowing and widening the filter preserves the chosen order until the next sort.
+#[test]
+fn filtering_keeps_sort_order_across_hidden_items_and_refresh() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir(root.join("docs")).unwrap();
+    fs::write(root.join("doc.txt"), "1").unwrap();
+    fs::write(root.join("other"), "22").unwrap();
+    fs::write(root.join(".doc"), "333").unwrap();
+    let mut browser = Browser::new(root.into());
+    browser
+        .loaded(root.into(), Travel::Refresh, files::list(root).unwrap())
+        .unwrap();
+    browser.set_query("DOC");
+    browser.filter();
+    browser.select(1, false, false);
+    browser.sort_by(Sort::Size);
+    assert_eq!(browser.selection(), [root.join("doc.txt")]);
+    browser.set_show_hidden(true);
+    browser.clear_query();
+    browser.filter();
+    assert_eq!(browser.visible_len(), 4);
+    assert_eq!(browser.entry(0).name, "docs");
+    assert_eq!(browser.entry(1).name, ".doc");
+    assert_eq!(browser.entry(2).name, "other");
+    assert_eq!(browser.entry(3).name, "doc.txt");
+    browser.select(1, false, false);
+    browser.select(2, true, false);
+    browser.sort_by(Sort::Size);
+    assert_eq!(browser.selection(), [root.join("other"), root.join(".doc")]);
+    browser.set_query("missing");
+    browser.filter();
+    assert_eq!(browser.visible_len(), 0);
+    fs::write(root.join("missing"), "4").unwrap();
+    browser
+        .loaded(root.into(), Travel::Refresh, files::list(root).unwrap())
+        .unwrap();
+    assert_eq!(browser.visible_len(), 1);
+    assert_eq!(browser.entry(0).name, "missing");
+    assert!(!browser.has_selection());
 }
 
 #[test]
@@ -252,6 +325,98 @@ fn repeated_capture_expansion_respects_editor_limit() {
     );
 }
 
+// Exclusions apply to nested directories, even when a file has the same name.
+#[test]
+fn folder_search_includes_files_named_like_excluded_directories() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    fs::write(root.join("target"), "needle").unwrap();
+    fs::create_dir(root.join("node_modules")).unwrap();
+    fs::write(root.join("node_modules/ignored"), "needle").unwrap();
+    let re = regex::Regex::new("needle").unwrap();
+    let results = search::scan(root, &re, Arc::default());
+    assert_eq!(results.files.len(), 1);
+    assert_eq!(results.files[0].path, root.join("target"));
+    let explicit = search::scan(&root.join("node_modules"), &re, Arc::default());
+    assert_eq!(explicit.files.len(), 1);
+}
+
+// A save must never produce binary text that the editor refuses to reopen.
+#[test]
+fn reject_null_bytes_in_file_and_folder_edits() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("test.txt");
+    fs::write(&path, "before").unwrap();
+    assert!(search::save(&path, "before", "a\0b").is_err());
+    let query = Query {
+        find: "before".into(),
+        ..Default::default()
+    };
+    let results = search::scan(dir.path(), &query.compile().unwrap(), Arc::default());
+    let note = search::replace_files(results, query, "a\0b".into(), false);
+    assert!(note.contains("Skipped 1"), "{note}");
+    assert_eq!(search::read(&path).unwrap(), "before");
+}
+
+// A partial preview must never reach the write step.
+#[test]
+fn folder_replacement_refuses_incomplete_results() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    fs::write(root.join("a"), "x").unwrap();
+    fs::write(root.join("b"), "x".repeat(20_000)).unwrap();
+    let query = Query {
+        find: "x".into(),
+        ..Default::default()
+    };
+    let results = search::scan(root, &query.compile().unwrap(), Arc::default());
+    assert!(results.limited);
+    assert_eq!(results.hits, 1);
+    assert_eq!(results.rows.len(), 2);
+    assert_eq!(results.files.len(), 1);
+    search::replace_files(results, query, "y".into(), false);
+    assert_eq!(fs::read_to_string(root.join("a")).unwrap(), "x");
+}
+
+// At the exact limit, count all matches but keep just the heading and three excerpts.
+#[test]
+fn folder_search_accepts_the_exact_hit_limit() {
+    let dir = tempdir().unwrap();
+    fs::write(dir.path().join("many"), "x".repeat(20_000)).unwrap();
+    let re = regex::Regex::new("x").unwrap();
+    let results = search::scan(dir.path(), &re, Arc::default());
+    assert!(!results.limited);
+    assert_eq!(results.hits, 20_000);
+    assert_eq!(results.files[0].hits, 20_000);
+    assert_eq!(results.rows.len(), 4);
+}
+
+// A shared template must expand each file's own captures, including hits beyond the preview.
+#[test]
+fn folder_replacement_expands_all_captures_across_files() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    fs::write(root.join("a"), "item-1 item-2 item-3 item-4").unwrap();
+    fs::write(root.join("b"), "part-5").unwrap();
+    fs::write(root.join("c"), "no matches").unwrap();
+    let query = Query {
+        find: r"([a-z]+)-(\d+)".into(),
+        regex: true,
+        ..Default::default()
+    };
+    let results = search::scan(root, &query.compile().unwrap(), Arc::default());
+    assert_eq!(results.hits, 5);
+    assert_eq!(results.rows.len(), 6);
+    let note = search::replace_files(results, query, r"$2:\U$1".into(), false);
+    assert_eq!(note, "Updated 2 files.");
+    assert_eq!(
+        fs::read_to_string(root.join("a")).unwrap(),
+        "1:ITEM 2:ITEM 3:ITEM 4:ITEM"
+    );
+    assert_eq!(fs::read_to_string(root.join("b")).unwrap(), "5:PART");
+    assert_eq!(fs::read_to_string(root.join("c")).unwrap(), "no matches");
+}
+
 #[test]
 fn folder_replacement_respects_preview_and_concurrent_changes() {
     let dir = tempdir().unwrap();
@@ -373,7 +538,70 @@ fn gui_edit_save_and_discard_prompt() {
     frame(&mut app, &ctx, vec![Event::Text(" unsaved".into())]);
     frame(&mut app, &ctx, vec![key(Key::Escape, Modifiers::NONE)]);
     assert!(app.editor.is_some());
+    let cancel = pane_label(&mut app, &ctx, "Cancel");
+    click(&mut app, &ctx, cancel);
+    pane_label(&mut app, &ctx, "Unsaved");
     assert_eq!(fs::read_to_string(&path).unwrap(), saved);
+}
+
+// A window close is postponed until the user explicitly discards the dirty buffer.
+#[test]
+fn confirm_discard_resumes_window_close() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("draft.txt");
+    fs::write(&path, "Original").unwrap();
+    let (ctx, mut app) = make_app(dir.path());
+    app.browser.select(0, false, false);
+    app.edit();
+    frame(&mut app, &ctx, vec![]);
+    click(&mut app, &ctx, pos2(390., 204.));
+    frame(&mut app, &ctx, vec![Event::Text(" draft".into())]);
+
+    let input = || RawInput {
+        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1120., 720.))),
+        ..Default::default()
+    };
+    let mut close = input();
+    close
+        .viewports
+        .get_mut(&ViewportId::ROOT)
+        .unwrap()
+        .events
+        .push(ViewportEvent::Close);
+    let output = ctx.run(close, |ctx| app.draw(ctx));
+    assert!(
+        output.viewport_output[&ViewportId::ROOT]
+            .commands
+            .contains(&ViewportCommand::CancelClose)
+    );
+    frame(&mut app, &ctx, vec![]);
+    let output = ctx.run(input(), |ctx| app.draw(ctx));
+    let pos = output
+        .shapes
+        .iter()
+        .find_map(|shape| match &shape.shape {
+            Shape::Text(label) if label.galley.text() == "Discard" => {
+                Some(label.pos + vec2(4., 7.))
+            }
+            _ => None,
+        })
+        .unwrap();
+    let press = |pressed| Event::PointerButton {
+        pos,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    frame(&mut app, &ctx, vec![Event::PointerMoved(pos), press(true)]);
+    let mut release = input();
+    release.events.push(press(false));
+    let output = ctx.run(release, |ctx| app.draw(ctx));
+    assert!(
+        output.viewport_output[&ViewportId::ROOT]
+            .commands
+            .contains(&ViewportCommand::Close)
+    );
+    assert_eq!(fs::read_to_string(path).unwrap(), "Original");
 }
 
 #[test]
@@ -496,6 +724,48 @@ fn arrows_select_and_space_previews_in_list_and_grid() {
         tap(&mut app, &ctx, Key::Space);
         assert_eq!(app.viewing(), Some(root.join("a.txt").as_path()));
     }
+}
+
+// Opening an unsupported file from the listing should explain why it stayed closed.
+#[test]
+fn failed_preview_reports_error_in_listing() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("binary.dat");
+    fs::write(&path, [0, 1]).unwrap();
+    let (ctx, mut app) = make_app(dir.path());
+    app.browser.select(0, false, false);
+    tap(&mut app, &ctx, Key::Space);
+    assert!(
+        app.error
+            .as_deref()
+            .is_some_and(|e| e.contains("Cannot preview binary.dat"))
+    );
+    assert!(app.viewing().is_none());
+    assert_eq!(app.browser.selection(), [path]);
+}
+
+// The preview shows three excerpts but navigation and replacement use the full count.
+#[test]
+fn folder_preview_opens_the_clicked_unicode_match() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let path = root.join("hits.txt");
+    let text = format!(
+        "first needle\n\n{}needle\nthird needle\nlast needle",
+        "é".repeat(80)
+    );
+    fs::write(&path, text).unwrap();
+    let (ctx, mut app) = make_app(root);
+    app.find_in_files();
+    frame(&mut app, &ctx, vec![]);
+    frame(&mut app, &ctx, vec![Event::Text("needle".into())]);
+    let search = pane_label(&mut app, &ctx, "Search folder");
+    click(&mut app, &ctx, search);
+    pane_label(&mut app, &ctx, "4 matches in 1 file");
+    let third = pane_label(&mut app, &ctx, "4   third needle");
+    click(&mut app, &ctx, third);
+    pane_label(&mut app, &ctx, "3 of 4");
+    assert_eq!(app.viewing(), Some(path.as_path()));
 }
 
 #[test]

@@ -28,7 +28,7 @@ struct Load {
     folder: PathBuf,
     travel: Travel,
     entries: io::Result<Vec<Entry>>,
-    selection: io::Result<Vec<PathBuf>>,
+    selection: Option<io::Result<Vec<PathBuf>>>,
 }
 
 /// Shared desktop application state owning browser, tree, editor, preview and dialog state.
@@ -101,19 +101,11 @@ impl Explorer {
             Some(_) => "Updating folder…",
             None => "Loading…",
         };
-        let previous = if travel == Travel::Refresh {
-            self.browser.selection()
-        } else {
-            vec![]
-        };
         let (tx, rx) = mpsc::channel();
         self.pending = Some(rx);
         let ctx = ctx.clone();
         thread::spawn(move || {
-            let selection = match change {
-                Some(change) => change.apply(&folder),
-                None => Ok(previous),
-            };
+            let selection = change.map(|change| change.apply(&folder));
             let entries = files::list(&folder);
             let _ = tx.send(Load {
                 folder,
@@ -137,24 +129,25 @@ impl Explorer {
             Ok(load) => {
                 match load.entries {
                     Ok(entries) => {
+                        if let Err(message) = self.browser.loaded(load.folder, load.travel, entries)
+                        {
+                            self.error = Some(message.into());
+                            return;
+                        }
                         if self.image.is_none() {
                             self.preview.invalidate();
                         }
-                        self.browser.loaded(load.folder, load.travel, entries);
                         self.tree
                             .loaded(&self.browser, load.travel == Travel::Refresh);
-                        if let Ok(paths) = load.selection.as_ref() {
-                            self.browser.restore(paths.clone());
-                            if load.travel != Travel::Refresh {
-                                self.browser.reveal_start();
-                            }
+                        if let Some(Ok(paths)) = &load.selection {
+                            self.browser.restore(paths.iter());
                         }
                     }
                     Err(e) => {
                         self.error = Some(format!("Cannot read {}. {e}", load.folder.display()))
                     }
                 }
-                if let Err(e) = load.selection {
+                if let Some(Err(e)) = load.selection {
                     self.error = Some(e.to_string());
                 }
             }
@@ -262,6 +255,8 @@ impl Explorer {
                     self.preview.report_error(message);
                 } else if let Some(editor) = &mut self.editor {
                     editor.report_error(message);
+                } else {
+                    self.error = Some(message);
                 }
                 return;
             }
@@ -269,7 +264,7 @@ impl Explorer {
             self.preview.invalidate();
         }
         self.error = None;
-        self.browser.restore(vec![file.path.clone()]);
+        self.browser.select_entry(index);
     }
 
     pub fn view_selected(&mut self) {

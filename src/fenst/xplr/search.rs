@@ -16,7 +16,7 @@ use std::{
 
 const FILE_LIMIT: usize = 4 * 1024 * 1024;
 const REPLACEMENT_TOO_LARGE: &str = "Replacement exceeds 4 MiB.";
-const MAX_HITS: usize = 20_000;
+const MAX_HITS: u32 = 20_000;
 const SNAPSHOT_LIMIT: usize = 64 * 1024 * 1024;
 
 pub fn read(path: &Path) -> io::Result<String> {
@@ -40,11 +40,17 @@ pub fn save(path: &Path, original: &str, next: &str) -> io::Result<()> {
     if next.len() > FILE_LIMIT {
         return Err(io::Error::other("The edited file exceeds 4 MiB."));
     }
+    if next.contains('\0') {
+        return Err(io::Error::other("Text files cannot contain null bytes."));
+    }
     let meta = fs::symlink_metadata(path)?;
     if meta.permissions().readonly() {
         return Err(io::Error::other("File is read-only."));
     }
-    let mut temp = tempfile::NamedTempFile::new_in(path.parent().unwrap())?;
+    let folder = path
+        .parent()
+        .ok_or_else(|| io::Error::other("Missing file folder."))?;
+    let mut temp = tempfile::NamedTempFile::new_in(folder)?;
     temp.write_all(next.as_bytes())?;
     temp.as_file().set_permissions(meta.permissions())?;
     temp.as_file().sync_all()?;
@@ -94,19 +100,41 @@ impl Query {
         preserve: bool,
         only: Option<usize>,
     ) -> Result<String, String> {
-        let re = self.compile()?;
-        let groups = u32::try_from(re.captures_len()).unwrap_or(u32::MAX);
-        let template = replacement::Template::New(replacement, self.regex, groups);
-        let mut output = String::new();
+        Replacement::new(self, replacement, preserve)?.apply(text, only)
+    }
+}
+
+/// Compiled expression and replacement template shared by every file in one operation.
+struct Replacement<'a> {
+    _pattern: Regex,
+    _template: replacement::Template<'a>,
+    _preserve: bool,
+}
+
+impl<'a> Replacement<'a> {
+    // Resolve capture references against the expression that will produce them.
+    fn new(query: &Query, replacement: &'a str, preserve: bool) -> Result<Self, String> {
+        let pattern = query.compile()?;
+        let groups = u32::try_from(pattern.captures_len()).unwrap_or(u32::MAX);
+        Ok(Self {
+            _pattern: pattern,
+            _template: replacement::Template::New(replacement, query.regex, groups),
+            _preserve: preserve,
+        })
+    }
+
+    // Expand one match or all matches while enforcing the editor's byte limit.
+    fn apply(&self, text: &str, only: Option<usize>) -> Result<String, String> {
+        let mut output = String::with_capacity(text.len().min(FILE_LIMIT));
         let mut end = 0;
-        for (i, groups) in re.captures_iter(text).enumerate() {
+        for (i, groups) in self._pattern.captures_iter(text).enumerate() {
             if only.is_some_and(|n| n != i) {
                 continue;
             }
             let m = groups.get(0).unwrap();
             output.push_str(&text[end..m.start()]);
-            template
-                .Append(&mut output, &groups, preserve, FILE_LIMIT)
+            self._template
+                .Append(&mut output, &groups, self._preserve, FILE_LIMIT)
                 .map_err(|()| REPLACEMENT_TOO_LARGE)?;
             end = m.end();
             if only.is_some() {
@@ -125,30 +153,44 @@ impl Query {
 pub struct FileMatch {
     pub path: PathBuf,
     pub original: String,
-    pub matches: Vec<Range<usize>>,
+    pub hits: u32,
     pub included: bool,
+}
+
+/// One file heading or clickable excerpt, indexed into the scan's immutable text snapshots.
+pub enum PreviewRow {
+    File(u32),
+    Match {
+        file: u32,
+        index: u32,
+        line: u32,
+        range: Range<usize>,
+    },
 }
 
 /// Aggregate results and limit flags returned by a folder scan.
 #[derive(Default)]
 pub struct Results {
     pub files: Vec<FileMatch>,
-    pub skipped: usize,
+    pub rows: Vec<PreviewRow>,
+    pub hits: u32,
+    pub skipped: u32,
     pub limited: bool,
 }
 
+// Count every hit within the budget, retaining only the first three excerpts per file.
 pub fn scan(folder: &Path, re: &Regex, cancel: Arc<AtomicBool>) -> Results {
     let mut result = Results::default();
     let mut bytes = 0;
-    let mut total = 0;
     let entries = walkdir::WalkDir::new(folder)
         .follow_root_links(false)
         .sort_by_file_name()
         .into_iter()
         .filter_entry(|e| {
-            if e.file_type().is_dir()
-                && !e.metadata().is_ok_and(|meta| !crate::files::is_link(&meta))
-            {
+            if !e.file_type().is_dir() {
+                return true;
+            }
+            if !e.metadata().is_ok_and(|meta| !crate::files::is_link(&meta)) {
                 return false;
             }
             e.depth() == 0
@@ -159,6 +201,7 @@ pub fn scan(folder: &Path, re: &Regex, cancel: Arc<AtomicBool>) -> Results {
         });
     for entry in entries {
         if cancel.load(Ordering::Relaxed) {
+            result.limited = true;
             break;
         }
         let Ok(item) = entry else {
@@ -172,52 +215,82 @@ pub fn scan(folder: &Path, re: &Regex, cancel: Arc<AtomicBool>) -> Results {
             result.skipped += 1;
             continue;
         };
-        let matches: Vec<_> = re
-            .find_iter(&original)
-            .take(MAX_HITS - total + 1)
-            .map(|m| m.range())
-            .collect();
-        if matches.is_empty() {
+        let mut preview = [None; 3];
+        let mut hits = 0u32;
+        let budget = MAX_HITS - result.hits;
+        for hit in re.find_iter(&original).take((budget + 1) as usize) {
+            if let Some(slot) = preview.get_mut(hits as usize) {
+                *slot = Some(hit);
+            }
+            hits += 1;
+        }
+        if hits == 0 {
             continue;
         }
-        total += matches.len();
         bytes += original.len();
-        if total > MAX_HITS || bytes > SNAPSHOT_LIMIT {
+        if hits > budget || bytes > SNAPSHOT_LIMIT {
             result.limited = true;
             break;
+        }
+        let file = result.files.len() as u32;
+        result.hits += hits;
+        result.rows.push(PreviewRow::File(file));
+        let mut line = 1;
+        let mut previous = 0;
+        for (index, hit) in preview.into_iter().flatten().enumerate() {
+            line += original[previous..hit.start()].matches('\n').count() as u32;
+            previous = hit.start();
+            result.rows.push(PreviewRow::Match {
+                file,
+                index: index as u32,
+                line,
+                range: hit.range(),
+            });
         }
         result.files.push(FileMatch {
             path: item.into_path(),
             original,
-            matches,
+            hits,
             included: true,
         });
     }
     result
 }
 
+// Only complete previews can be applied. Each save rechecks the file on disk.
 pub fn replace_files(result: Results, query: Query, replacement: String, preserve: bool) -> String {
-    let mut changed = 0;
-    let mut errors = vec![];
+    if result.limited {
+        return "Incomplete search. No files updated.".into();
+    }
+    let operation = match Replacement::new(&query, &replacement, preserve) {
+        Ok(operation) => operation,
+        Err(error) => {
+            return error;
+        }
+    };
+    let mut changed = 0u32;
+    let mut skipped = 0u32;
+    let mut first = None;
     for file in result.files.into_iter().filter(|f| f.included) {
-        let outcome = query
-            .replace(&file.original, &replacement, preserve, None)
-            .and_then(|next| {
-                if next == file.original {
-                    return Ok(false);
-                }
-                save(&file.path, &file.original, &next).map_err(|e| e.to_string())?;
-                Ok(true)
-            });
+        let outcome = operation.apply(&file.original, None).and_then(|next| {
+            if next == file.original {
+                return Ok(false);
+            }
+            save(&file.path, &file.original, &next).map_err(|e| e.to_string())?;
+            Ok(true)
+        });
         match outcome {
             Ok(true) => changed += 1,
             Ok(false) => {}
-            Err(e) => errors.push(format!("{} — {e}", file.path.display())),
+            Err(e) => {
+                skipped += 1;
+                first.get_or_insert_with(|| format!("{} — {e}", file.path.display()));
+            }
         }
     }
     let mut note = format!("Updated {changed} files.");
-    if let Some(first) = errors.first() {
-        note.push_str(&format!(" Skipped {}. {first}", errors.len()));
+    if let Some(first) = first {
+        note.push_str(&format!(" Skipped {skipped}. {first}"));
     }
     note
 }
