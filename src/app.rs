@@ -10,6 +10,7 @@ use std::{
 use crate::{
     browser::{Browser, Travel},
     files::{self, Change, Clipboard, Entry},
+    history::{History, Item, Kind},
     ui::{View, places},
 };
 
@@ -43,6 +44,8 @@ pub struct Explorer {
     _compact: bool,
     _extensions: bool,
     _click_preview: bool,
+    _recents: History,
+    _reopen: Option<Item>,
     pub columns: usize,
     pub tree: crate::tree::FolderTree,
     pub quick_access: bool,
@@ -76,6 +79,8 @@ impl Explorer {
             _compact: crate::platform::browse_flag("compact"),
             _extensions: crate::platform::browse_flag("extensions"),
             _click_preview: crate::platform::browse_flag("click-preview"),
+            _recents: History::default(),
+            _reopen: None,
             columns: 1,
             tree: Default::default(),
             quick_access: crate::platform::quick_access(),
@@ -92,8 +97,62 @@ impl Explorer {
             status: "",
             pending: None,
         };
-        app.refresh(ctx);
+        app.load(ctx, app.browser.folder().to_owned(), Travel::Visit, None);
         app
+    }
+
+    // Only the desktop entry point reads the user's history. Tests start with empty lists.
+    pub fn load_history(&mut self) {
+        if let Some(path) = crate::platform::preference_path("history") {
+            match History::Load(&path) {
+                Ok(history) => self._recents = history,
+                Err(err) => self.error = Some(format!("Cannot read history. {err}")),
+            }
+        }
+    }
+
+    pub fn recents(&mut self) -> &mut History {
+        &mut self._recents
+    }
+
+    pub fn dialog_input(&mut self) -> (&mut String, &mut History) {
+        (&mut self.input, &mut self._recents)
+    }
+
+    pub fn remember_filter(&mut self) {
+        self._recents.Remember(Kind::Filter, self.browser.query());
+    }
+
+    // Lend the editor the same lists used by the browser, including folder searches.
+    pub fn editor_with_history(&mut self) -> Option<(&mut crate::editor::Editor, &mut History)> {
+        Some((self.editor.as_mut()?, &mut self._recents))
+    }
+
+    // Reopen internal files through the normal folder loader and unsaved-edit guard.
+    pub fn open_recent(&mut self, ctx: &Context, item: Item) {
+        let path = Path::new(&item.value);
+        if self.busy() || self.viewing() == Some(path) {
+            return;
+        }
+        if item.kind == Kind::External {
+            self.open_external(path);
+        } else if let Some(parent) = path.parent() {
+            self.visit(ctx, parent.to_owned());
+            if self.busy() {
+                self._reopen = Some(item);
+            }
+        }
+    }
+
+    // Record an external open only when the system accepted the launch.
+    fn open_external(&mut self, path: &Path) {
+        if !path.is_file() {
+            self.error = Some(format!("File unavailable. {}", path.display()));
+        } else if let Err(e) = open::that_detached(path) {
+            self.error = Some(format!("Cannot open {}. {e}", path.display()));
+        } else {
+            self._recents.Visit(Kind::External, path);
+        }
     }
 
     pub fn busy(&self) -> bool {
@@ -190,6 +249,7 @@ impl Explorer {
             return;
         }
         self.pending = None;
+        let reopen = self._reopen.take();
         self.status = "";
         match result {
             Ok(load) => {
@@ -207,6 +267,22 @@ impl Explorer {
                             .loaded(&self.browser, load.travel == Travel::Refresh);
                         if let Some(Ok(paths)) = &load.selection {
                             self.browser.restore(paths.iter());
+                        }
+                        if load.travel != Travel::Refresh {
+                            self._recents.Visit(Kind::Folder, self.browser.folder());
+                        }
+                        if let Some(item) = reopen {
+                            let path = Path::new(&item.value);
+                            if let Some(index) = self
+                                .browser
+                                .entries()
+                                .iter()
+                                .position(|e| !e.folder && e.path == path)
+                            {
+                                self.view_entry(index, item.kind == Kind::File);
+                            } else {
+                                self.error = Some(format!("File unavailable. {}", item.value));
+                            }
                         }
                     }
                     Err(e) => {
@@ -274,6 +350,7 @@ impl Explorer {
     }
 
     pub fn submit_address(&mut self, ctx: &Context, address: &str) {
+        self._recents.Remember(Kind::Address, address);
         let path = Path::new(address);
         let target = if let Ok(tail) = path.strip_prefix("~")
             && let Some(home) = dirs::home_dir()
@@ -295,6 +372,11 @@ impl Explorer {
     }
 
     pub fn view_file(&mut self, index: usize) {
+        self.view_entry(index, false);
+    }
+
+    // Remember when a text file was explicitly opened with the editor, even for an image suffix.
+    fn view_entry(&mut self, index: usize, force_text: bool) {
         let file = &self.browser.entries()[index];
         if file.folder || self.viewing() == Some(&file.path) {
             return;
@@ -302,7 +384,7 @@ impl Explorer {
         if self.editor.as_mut().is_some_and(|e| !e.can_leave()) {
             return;
         }
-        if crate::preview::supported(file) {
+        if !force_text && crate::preview::supported(file) {
             // Keep the search session available when browsing through images.
             if let Some(editor) = &mut self.editor {
                 editor.clear_document();
@@ -326,6 +408,7 @@ impl Explorer {
                 }
                 return;
             }
+            self._recents.Visit(Kind::File, &file.path);
             self.image = None;
             self.preview.invalidate();
         }
@@ -345,8 +428,8 @@ impl Explorer {
         let entry = self.browser.entry(pos);
         if entry.folder {
             self.visit(ctx, entry.path.clone());
-        } else if let Err(e) = open::that_detached(&entry.path) {
-            self.error = Some(format!("Cannot open {}. {e}", entry.name));
+        } else {
+            self.open_external(&entry.path.clone());
         }
     }
 
@@ -457,7 +540,10 @@ impl Explorer {
     pub fn edit(&mut self) {
         if let [path] = self.browser.selection().as_slice() {
             match crate::editor::Editor::open(path) {
-                Ok(editor) => self.editor = Some(editor),
+                Ok(editor) => {
+                    self._recents.Visit(Kind::File, path);
+                    self.editor = Some(editor);
+                }
                 Err(e) => self.error = Some(format!("Cannot edit {}. {e}", path.display())),
             }
         }
@@ -596,6 +682,14 @@ impl eframe::App for Explorer {
     fn update(&mut self, ctx: &Context, _: &mut eframe::Frame) {
         let previous = self.browse_preferences();
         self.draw(ctx);
+        if self._recents.TakeChanges() {
+            let saved = crate::platform::preference_path("history")
+                .ok_or_else(|| io::Error::other("Settings folder unavailable"))
+                .and_then(|path| self._recents.Save(&path));
+            if let Err(err) = saved {
+                self.error = Some(format!("Cannot save history. {err}"));
+            }
+        }
         // Only explicit changes override Explorer's defaults on future launches.
         for ((_, before), (key, after)) in previous.into_iter().zip(self.browse_preferences()) {
             if before != after

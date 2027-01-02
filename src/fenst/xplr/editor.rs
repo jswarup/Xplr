@@ -1,6 +1,9 @@
 // editor.rs ------------------------------------------------------------------------------------------------------
+mod syntax;
+
+use crate::history::{History, Kind};
 use crate::search::{self, PreviewRow, Query, Results};
-use crate::ui::style::{BLUE, BORDER, MUTED, PALE, WHITE};
+use crate::ui::style::{BLUE, BORDER, MUTED, WHITE};
 use eframe::egui::*;
 use egui_phosphor::regular as ic;
 use std::{
@@ -14,6 +17,7 @@ use std::{
     },
     thread,
 };
+use syntax::{Language, Syntax};
 
 // Built-in text editor pane with find, replace and folder-wide replacement workflows.
 
@@ -22,6 +26,7 @@ struct Document {
     _path: PathBuf,
     _original: String,
     _text: String,
+    _syntax: Syntax,
     _pattern: Option<regex::Regex>,
     // egui positions count characters, while regex matches use byte offsets.
     _matches: Vec<Range<usize>>,
@@ -35,6 +40,7 @@ impl Document {
         Ok(Self {
             _path: path.into(),
             _text: original.clone(),
+            _syntax: Syntax::New(path),
             _original: original,
             _pattern: None,
             _matches: vec![],
@@ -110,6 +116,10 @@ impl Document {
             .id_salt(id)
             .auto_shrink([false, false])
             .show(ui, |ui| {
+                let mut layouter = |ui: &Ui, buffer: &dyn TextBuffer, width: f32| {
+                    let job = self._syntax.Layout(buffer.as_str(), width);
+                    ui.fonts_mut(|fonts| fonts.layout_job(job))
+                };
                 let mut output = TextEdit::multiline(&mut self._text)
                     .id(id)
                     .code_editor()
@@ -119,7 +129,8 @@ impl Document {
                         ..Default::default()
                     })
                     .frame(false)
-                    .font(FontId::monospace(15.))
+                    .font(FontId::monospace(syntax::FONT_SIZE))
+                    .layouter(&mut layouter)
                     .desired_width(f32::INFINITY)
                     .desired_rows(30)
                     .min_size(vec2(width - 58., ui.available_height()))
@@ -299,10 +310,11 @@ impl Editor {
         self._replacing = false;
     }
 
-    fn start_search(&mut self, ctx: &Context) {
+    fn start_search(&mut self, ctx: &Context, history: &mut History) {
         match self._query.compile() {
             Err(e) => self._note = e,
             Ok(re) => {
+                history.Remember(Kind::Find, &self._query.find);
                 self._note = "Searching…".into();
                 self._results = None;
                 let root = self._root.clone().unwrap();
@@ -338,7 +350,7 @@ impl Editor {
         }
     }
 
-    fn find_bar(&mut self, ui: &mut Ui) {
+    fn find_bar(&mut self, ui: &mut Ui, history: &mut History) {
         let mut changed = false;
         let mut run = false;
         let mut step = 0isize;
@@ -346,12 +358,13 @@ impl Editor {
         let mut all = false;
         ui.horizontal_wrapped(|ui| {
             ui.label("Find");
-            let search = ui.add(
-                TextEdit::singleline(&mut self._query.find)
-                    .background_color(PALE)
-                    .margin(Margin::symmetric(9, 6))
-                    .desired_width(226.)
-                    .hint_text("Find text"),
+            let search = crate::ui::history_input(
+                ui,
+                history,
+                Kind::Find,
+                &mut self._query.find,
+                "Find text",
+                226.,
             );
             if self._focus {
                 search.request_focus();
@@ -395,12 +408,13 @@ impl Editor {
         });
         ui.horizontal_wrapped(|ui| {
             ui.label("With");
-            ui.add(
-                TextEdit::singleline(&mut self._replace)
-                    .background_color(PALE)
-                    .margin(Margin::symmetric(9, 6))
-                    .desired_width(226.)
-                    .hint_text("Replace with"),
+            crate::ui::history_input(
+                ui,
+                history,
+                Kind::Replace,
+                &mut self._replace,
+                "Replace with",
+                226.,
             );
             ui.checkbox(&mut self._preserve, "Preserve case");
             if self._doc.is_some() {
@@ -427,6 +441,9 @@ impl Editor {
             self._results = None;
         }
         if let Some(doc) = &mut self._doc {
+            if step != 0 {
+                history.Remember(Kind::Find, &self._query.find);
+            }
             if changed {
                 if let Err(e) = doc.find(&self._query) {
                     self._note = e;
@@ -447,6 +464,8 @@ impl Editor {
                     replace.then_some(current),
                 ) {
                     Ok(text) => {
+                        history.Remember(Kind::Find, &self._query.find);
+                        history.Remember(Kind::Replace, &self._replace);
                         doc._text = text;
                         doc.rescan();
                         doc._reveal = true;
@@ -456,12 +475,12 @@ impl Editor {
                 }
             }
         } else if run {
-            self.start_search(ui.ctx());
+            self.start_search(ui.ctx(), history);
         }
     }
 
     // Draw only the headings and excerpts visible in the scroll area.
-    fn result_list(&mut self, ui: &mut Ui) {
+    fn result_list(&mut self, ui: &mut Ui, history: &mut History) {
         let Some(results) = &mut self._results else {
             if self._pending.is_none() {
                 ui.label("Search UTF-8 text files up to 4 MiB in this folder and its subfolders.");
@@ -528,11 +547,13 @@ impl Editor {
             let path = results.files[i as usize].path.clone();
             if let Err(e) = self.open_document(&path, n as usize) {
                 self._note = e.to_string();
+            } else {
+                history.Visit(Kind::File, &path);
             }
         }
     }
 
-    pub fn show(&mut self, ctx: &Context) -> bool {
+    pub fn show(&mut self, ctx: &Context, history: &mut History) -> bool {
         self.poll();
         let mut back = false;
         let dirty = self._doc.as_ref().is_some_and(|d| d._text != d._original);
@@ -552,7 +573,9 @@ impl Editor {
             if ctx.input(|i| i.modifiers.command && i.key_pressed(Key::S)) {
                 self.save();
             }
-            back = ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
+            if !Popup::is_any_open(ctx) {
+                back = ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
+            }
         }
         CentralPanel::default()
             .frame(Frame::new().inner_margin(18).fill(Color32::WHITE))
@@ -588,6 +611,20 @@ impl Editor {
                     {
                         self.save();
                     }
+                    if let Some(doc) = &mut self._doc {
+                        let mut language = doc._syntax.Language();
+                        ComboBox::from_id_salt("editor-language")
+                            .width(114.)
+                            .selected_text(language.Name())
+                            .show_ui(ui, |ui| {
+                                for choice in Language::ALL {
+                                    ui.selectable_value(&mut language, choice, choice.Name());
+                                }
+                            })
+                            .response
+                            .on_hover_text("Syntax highlighting for this document");
+                        doc._syntax.SetLanguage(language);
+                    }
                     let path = self
                         ._doc
                         .as_ref()
@@ -607,7 +644,10 @@ impl Editor {
                     );
                 });
                 ui.separator();
-                ui.add_enabled_ui(self._pending.is_none(), |ui| self.find_bar(ui));
+                if back {
+                    ui.memory_mut(|m| m.stop_text_input());
+                }
+                ui.add_enabled_ui(self._pending.is_none(), |ui| self.find_bar(ui, history));
                 if !self._note.is_empty() {
                     ui.label(&self._note);
                 }
@@ -617,7 +657,7 @@ impl Editor {
                         self._note.clear();
                     }
                 } else {
-                    self.result_list(ui);
+                    self.result_list(ui, history);
                 }
             });
         if back && self._doc.as_ref().is_some_and(|d| d._text != d._original) {
@@ -655,7 +695,11 @@ impl Editor {
             }
             if accept {
                 match action {
-                    Confirmation::Replace => self.run_replace(ctx),
+                    Confirmation::Replace => {
+                        history.Remember(Kind::Find, &self._query.find);
+                        history.Remember(Kind::Replace, &self._replace);
+                        self.run_replace(ctx);
+                    }
                     Confirmation::Back => back = true,
                     Confirmation::Close => {
                         ctx.send_viewport_cmd(ViewportCommand::Close);

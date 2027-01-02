@@ -8,7 +8,7 @@ mod pedestel;
 
 use eframe::egui;
 use fascia::xplrui as ui;
-use fenst::xplr::{browser, editor, files, platform, preview, search, tree};
+use fenst::xplr::{browser, editor, files, history, platform, preview, search, tree};
 
 // Desktop application entry point and native window setup.
 
@@ -29,7 +29,9 @@ fn main() -> eframe::Result {
         options,
         Box::new(move |cc| {
             ui::configure(&cc.egui_ctx);
-            Ok(Box::new(app::Explorer::new(&cc.egui_ctx, folder)))
+            let mut app = app::Explorer::new(&cc.egui_ctx, folder);
+            app.load_history();
+            Ok(Box::new(app))
         }),
     )
 }

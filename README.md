@@ -49,9 +49,25 @@ Try opening **Documents** under **Quick access** on the left. Click a text file 
 
 Transfers refuse to overwrite existing destinations. Moving works within a filesystem. For other volumes, copy the files and verify them before removing the originals. Recursive copies skip no content silently. Encountering a link, reparse point or unsupported file type stops that copy. Earlier completed items in a batch remain at the destination. File transfers use an in-app clipboard. Other applications receive plain-text paths.
 
+## Recent files, folders and inputs
+
+Open a file, then go to another folder. Choose **Recent files** above the folder tree and select the file to reopen it. The name appears above the path so you can distinguish files with the same name. An arrow pointing up and right means the file opens in its default application.
+
+Use the down arrow at the right of the address bar to revisit a folder. The same menu lists paths you typed. Choosing a typed path fills the address bar so you can edit it before pressing **Enter**.
+
+The folder filter, **Find**, **With**, **New folder**, **Rename** and **Move to folder** each have their own dropdown. For example, type `report` into **Find**, press **Enter**, then open another file. Use the arrow beside **Find** to reuse `report`. Choosing a replacement fills **With**. You still decide when to press **Replace** or **Replace all**.
+
+Click **×** on the right of a history entry to forget just that entry. **Clear list** forgets all entries in that list. Both actions leave your files and current input unchanged.
+
+Xplr keeps distinct nonempty values, most recent first. It saves completed inputs and paths locally without encryption in `Xplr/history` under your configuration folder (`%APPDATA%\Xplr\history` on Windows). Search and replacement text can include sensitive information. The history excludes document contents and individual keystrokes.
+
 ## Text editing and replacement
 
-Click a text file or press **F4** on a selected file. Use Ctrl+F to focus Find, F3 for the next match and Ctrl+S to save. Replace and Replace all change the editor buffer. Leaving with unsaved edits requires confirmation.
+Select a text file and press **F4**. Try opening a C++ file such as `widget.cpp` and look for **C++** beside **Save**. Xplr uses different colors for keywords, strings, comments and other parts of the code. A shared `.h` header opens as C. If it contains C++ code, choose **C++** from the same menu to highlight words such as `class` and `template`. The choice lasts until you close the document and leaves the file contents unchanged.
+
+Xplr recognizes C, C++, Rust, JSON, TOML and Markdown. Select **Plain text** to turn colors off. Files larger than 512 KiB and text requiring more than 32,768 separate color runs use plain text to keep memory use down. The 4 MiB editing limit still applies.
+
+Use Ctrl+F to focus Find, F3 for the next match and Ctrl+S to save. Replace and Replace all change the editor buffer. Leaving with unsaved edits requires confirmation.
 
 Switching files in the tree keeps your Find and Replace settings, including when you preview an image along the way. If you opened a folder search result, **Back** or Escape returns to the results. Changing the search query or saving a file clears those results.
 

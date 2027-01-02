@@ -520,6 +520,85 @@ fn tap(app: &mut Explorer, ctx: &Context, button: Key) {
     frame(app, ctx, vec![down, up]);
 }
 
+// A language override changes rendered spans without dirtying the document or its disk contents.
+#[test]
+fn gui_cpp_header_language_switch_preserves_text() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("widget.h");
+    let source = "class Widget { int n; }; // café\r\n";
+    fs::write(&path, source).unwrap();
+    let (ctx, mut app) = make_app(dir.path());
+    app.browser.select(0, false, false);
+    app.edit();
+    let draw = |app: &mut Explorer| ctx.run(RawInput::default(), |ctx| app.draw(ctx));
+    let color = |app: &mut Explorer| {
+        draw(app)
+            .shapes
+            .into_iter()
+            .find_map(|shape| {
+                if let Shape::Text(t) = shape.shape
+                    && t.galley.text() == source
+                {
+                    return Some(t.galley.job.sections[0].format.color);
+                }
+                None
+            })
+            .expect("The complete source is visible in the editor")
+    };
+    let c = color(&mut app);
+    let picker = draw(&mut app)
+        .shapes
+        .into_iter()
+        .find_map(|shape| {
+            if let Shape::Text(t) = shape.shape
+                && t.galley.text() == "C"
+                && t.pos.x > 240.
+            {
+                return Some(t.pos + vec2(3., 7.));
+            }
+            None
+        })
+        .expect("The .h language defaults to C");
+    click(&mut app, &ctx, picker);
+    let cpp = pane_label(&mut app, &ctx, "C++");
+    click(&mut app, &ctx, cpp);
+    assert_ne!(color(&mut app), c);
+    click(&mut app, &ctx, picker);
+    pane_label(&mut app, &ctx, "Plain text");
+    tap(&mut app, &ctx, Key::Escape);
+    assert_eq!(app.viewing(), Some(path.as_path()));
+    tap(&mut app, &ctx, Key::Escape);
+    assert!(app.editor.is_none());
+    assert_eq!(fs::read_to_string(&path).unwrap(), source);
+}
+
+// The live layouter must use the text after the paste in this same frame.
+#[test]
+fn gui_cpp_paste_styles_and_saves_unicode() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("main.cpp");
+    fs::write(&path, "").unwrap();
+    let (ctx, mut app) = make_app(dir.path());
+    app.browser.select(0, false, false);
+    app.edit();
+    frame(&mut app, &ctx, vec![]);
+    ctx.memory_mut(|m| m.request_focus(Id::new(("document", &path))));
+    let source = "const auto label = u8\"café 🍒\"; // hello\n";
+    let output = ctx.run(
+        RawInput {
+            events: vec![Event::Paste(source.into())],
+            ..Default::default()
+        },
+        |ctx| app.draw(ctx),
+    );
+    assert!(output.shapes.iter().any(|shape| {
+        matches!(&shape.shape, Shape::Text(t) if t.galley.text() == source
+            && t.galley.job.sections.len() > 3)
+    }));
+    frame(&mut app, &ctx, vec![key(Key::S, Modifiers::COMMAND)]);
+    assert_eq!(fs::read_to_string(path).unwrap(), source);
+}
+
 #[test]
 fn gui_edit_save_and_discard_prompt() {
     let dir = tempdir().unwrap();
@@ -699,6 +778,266 @@ fn pane_label(app: &mut Explorer, ctx: &Context, text: &str) -> Pos2 {
         assert!(start.elapsed() < Duration::from_secs(5), "Missing {text}");
         thread::sleep(Duration::from_millis(3));
     }
+}
+
+// A clean start reads only submitted history, preserving exact Unicode and replacement syntax.
+#[test]
+fn history_round_trip_and_selective_removal() {
+    use crate::history::{History, Kind};
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("settings/history");
+    let mut history = History::Load(&path).unwrap();
+    for kind in [
+        Kind::Create,
+        Kind::Rename,
+        Kind::Move,
+        Kind::Find,
+        Kind::Replace,
+        Kind::Filter,
+        Kind::Address,
+    ] {
+        history.Remember(kind, "  $1\\é\t\r\n ");
+        history.Remember(kind, "second");
+        history.Remember(kind, "  $1\\é\t\r\n ");
+        history.Remember(kind, "");
+        assert_eq!(history.Len(kind), 2);
+    }
+    for i in 0..30 {
+        history.Remember(Kind::Filter, &i.to_string());
+    }
+    history.Visit(Kind::Folder, dir.path());
+    history.Visit(Kind::External, &path);
+    history.Visit(Kind::File, &path);
+    history.Save(&path).unwrap();
+    let mut loaded = History::Load(&path).unwrap();
+    assert_eq!(loaded.Len(Kind::Filter), 32);
+    assert_eq!(loaded.Len(Kind::File), 1);
+    assert_eq!(loaded.At(Kind::File, 0).kind, Kind::File);
+    assert_eq!(
+        loaded.At(Kind::Folder, 0).value,
+        dir.path().to_str().unwrap()
+    );
+    assert_eq!(loaded.At(Kind::Replace, 0).value, "  $1\\é\t\r\n ");
+    loaded.Remove(Kind::Replace, 0);
+    loaded.Clear(Kind::Rename);
+    loaded.Save(&path).unwrap();
+    let loaded = History::Load(&path).unwrap();
+    assert_eq!(loaded.Len(Kind::Rename), 0);
+    assert_eq!(loaded.Len(Kind::Create), 2);
+    assert_eq!(loaded.At(Kind::Replace, 0).value, "second");
+    assert_eq!(loaded.Len(Kind::Find), 2);
+    fs::write(&path, b"XPLR1\x02\xff\xff\xff\xff").unwrap();
+    assert!(History::Load(&path).is_err());
+}
+
+// Find a visible label anywhere in the window, including popup rows on the left.
+fn history_label(app: &mut Explorer, ctx: &Context, name: &str) -> Pos2 {
+    let draw = |app: &mut Explorer| ctx.run(RawInput::default(), |ctx| app.draw(ctx));
+    draw(app);
+    let output = draw(app);
+    output
+        .shapes
+        .iter()
+        .find_map(|shape| {
+            if let Shape::Text(t) = &shape.shape
+                && t.galley.text() == name
+                && shape.clip_rect.contains(t.pos)
+            {
+                return Some(t.visual_bounding_rect().center());
+            }
+            None
+        })
+        .unwrap_or_else(|| panic!("Missing {name}"))
+}
+
+// A right-edge X must not navigate or delete the file. Reopening another row follows its parent.
+#[test]
+fn gui_history_files_reopen_and_remove() {
+    use crate::history::Kind;
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let other = root.join("child");
+    fs::create_dir(&other).unwrap();
+    fs::write(root.join("first.txt"), "first").unwrap();
+    fs::write(root.join("second.txt"), "second").unwrap();
+    let (ctx, mut app) = make_app(root);
+    for pos in [1, 2] {
+        app.browser.select(pos, false, false);
+        app.edit();
+        frame(&mut app, &ctx, vec![]);
+        tap(&mut app, &ctx, Key::Escape);
+        ready(&mut app);
+    }
+    assert_eq!(app.recents().Len(Kind::File), 2);
+    app.visit(&ctx, root.join("missing"));
+    ready(&mut app);
+    assert_eq!(app.recents().Len(Kind::Folder), 1);
+    app.visit(&ctx, other.clone());
+    ready(&mut app);
+    let menu = history_label(&mut app, &ctx, "Recent files");
+    click(&mut app, &ctx, menu);
+    let cross = history_label(&mut app, &ctx, egui_phosphor::regular::X);
+    click(&mut app, &ctx, cross);
+    assert_eq!(app.recents().Len(Kind::File), 1);
+    assert_eq!(app.browser.folder(), other);
+    assert!(app.viewing().is_none() && !app.busy());
+    assert!(root.join("second.txt").is_file());
+    let remaining = app.recents().At(Kind::File, 0).clone();
+    assert_eq!(Path::new(&remaining.value), root.join("first.txt"));
+    let row = history_label(&mut app, &ctx, &remaining.value);
+    click(&mut app, &ctx, row);
+    ready(&mut app);
+    assert_eq!(app.browser.folder(), root);
+    assert_eq!(app.viewing(), Some(root.join("first.txt").as_path()));
+    assert_eq!(app.browser.selection(), [root.join("first.txt")]);
+}
+
+// Selecting a stored replacement only fills the field. The user must still invoke Replace.
+#[test]
+fn gui_history_find_and_replace_recall() {
+    use crate::history::Kind;
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("sample.txt");
+    fs::write(&path, "needle needle").unwrap();
+    let (ctx, mut app) = make_app(dir.path());
+    app.recents().Remember(Kind::Find, "needle");
+    app.recents().Remember(Kind::Replace, "thread");
+    app.browser.select(0, false, false);
+    app.edit();
+    let arrow = |app: &mut Explorer, hint: &str| {
+        let y = pane_label(app, &ctx, hint).y;
+        let output = ctx.run(RawInput::default(), |ctx| app.draw(ctx));
+        output
+            .shapes
+            .into_iter()
+            .find_map(|shape| {
+                if let Shape::Text(t) = shape.shape
+                    && t.galley.text() == egui_phosphor::regular::CARET_DOWN
+                    && t.pos.x > 240.
+                    && (t.visual_bounding_rect().center().y - y).abs() < 10.
+                {
+                    return Some(t.visual_bounding_rect().center());
+                }
+                None
+            })
+            .expect("History dropdown beside input")
+    };
+    let find = arrow(&mut app, "Find text");
+    click(&mut app, &ctx, find);
+    let needle = history_label(&mut app, &ctx, "needle");
+    click(&mut app, &ctx, needle);
+    pane_label(&mut app, &ctx, "1 of 2");
+    let replace = arrow(&mut app, "Replace with");
+    click(&mut app, &ctx, replace);
+    let thread = history_label(&mut app, &ctx, "thread");
+    click(&mut app, &ctx, thread);
+    pane_label(&mut app, &ctx, "thread");
+    pane_label(&mut app, &ctx, "needle needle");
+    let action = history_label(&mut app, &ctx, "Replace all");
+    click(&mut app, &ctx, action);
+    pane_label(&mut app, &ctx, "thread thread");
+    assert_eq!(fs::read_to_string(&path).unwrap(), "needle needle");
+    let other = dir.path().join("other.txt");
+    fs::write(&other, "other").unwrap();
+    app.recents().Visit(Kind::File, &other);
+    let item = app.recents().At(Kind::File, 0).clone();
+    app.open_recent(&ctx, item);
+    assert!(!app.busy());
+    assert_eq!(app.viewing(), Some(path.as_path()));
+    pane_label(&mut app, &ctx, "Save your edits");
+}
+
+// The live name filter records complete values, not every incremental keystroke.
+#[test]
+fn gui_history_filter_and_folder() {
+    use crate::history::Kind;
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let child = root.join("child");
+    fs::create_dir(&child).unwrap();
+    fs::write(root.join("needle.txt"), "test").unwrap();
+    let (ctx, mut app) = make_app(root);
+    frame(&mut app, &ctx, vec![key(Key::F, Modifiers::COMMAND)]);
+    frame(&mut app, &ctx, vec![Event::Text("need".into())]);
+    frame(&mut app, &ctx, vec![Event::Text("le".into())]);
+    tap(&mut app, &ctx, Key::Enter);
+    assert_eq!(app.recents().Len(Kind::Filter), 1);
+    assert_eq!(app.recents().At(Kind::Filter, 0).value, "needle");
+    app.visit(&ctx, child);
+    ready(&mut app);
+    frame(&mut app, &ctx, vec![]);
+    click(&mut app, &ctx, pos2(778., 26.));
+    let previous = history_label(&mut app, &ctx, root.to_str().unwrap());
+    click(&mut app, &ctx, previous);
+    ready(&mut app);
+    assert_eq!(app.browser.folder(), root);
+    click(&mut app, &ctx, pos2(1090., 26.));
+    let filter = history_label(&mut app, &ctx, "needle");
+    click(&mut app, &ctx, filter);
+    assert_eq!(app.browser.query(), "needle");
+    assert_eq!(app.browser.visible_len(), 1);
+}
+
+// Choosing a dialog entry fills the input, and only confirming it starts the operation.
+#[test]
+fn gui_history_name_dialog_and_clear() {
+    use crate::{app::Dialog, history::Kind};
+    let dir = tempdir().unwrap();
+    let (ctx, mut app) = make_app(dir.path());
+    app.recents().Remember(Kind::Create, "Work folder");
+    app.recents().Remember(Kind::Rename, "Keep this");
+    app.prompt(Dialog::Create);
+    history_label(&mut app, &ctx, "Create");
+    let output = ctx.run(RawInput::default(), |ctx| app.draw(ctx));
+    let button = output
+        .shapes
+        .into_iter()
+        .find_map(|shape| {
+            if let Shape::Text(t) = shape.shape
+                && t.galley.text() == egui_phosphor::regular::CARET_DOWN
+                && t.pos.x > 560.
+                && t.pos.y > 240.
+            {
+                return Some(t.visual_bounding_rect().center());
+            }
+            None
+        })
+        .expect("New folder dropdown");
+    click(&mut app, &ctx, button);
+    let row = history_label(&mut app, &ctx, "Work folder");
+    click(&mut app, &ctx, row);
+    assert_eq!(app.input, "Work folder");
+    assert!(app.dialog.is_some() && !app.busy());
+    click(&mut app, &ctx, button);
+    let clear = history_label(&mut app, &ctx, "Clear list");
+    click(&mut app, &ctx, clear);
+    assert_eq!(app.recents().Len(Kind::Create), 0);
+    assert_eq!(app.recents().Len(Kind::Rename), 1);
+    assert_eq!(app.input, "Work folder");
+    assert!(app.dialog.is_some());
+    tap(&mut app, &ctx, Key::Escape);
+    let create = history_label(&mut app, &ctx, "Create");
+    click(&mut app, &ctx, create);
+    ready(&mut app);
+    assert!(dir.path().join("Work folder").is_dir());
+    assert_eq!(app.recents().At(Kind::Create, 0).value, "Work folder");
+}
+
+// Back finishes a live find even when the user never clicked Next.
+#[test]
+fn gui_history_keeps_last_find_on_escape() {
+    use crate::history::Kind;
+    let dir = tempdir().unwrap();
+    fs::write(dir.path().join("note.txt"), "text").unwrap();
+    let (ctx, mut app) = make_app(dir.path());
+    app.browser.select(0, false, false);
+    app.find_in_files();
+    frame(&mut app, &ctx, vec![]);
+    frame(&mut app, &ctx, vec![Event::Text("tex".into())]);
+    frame(&mut app, &ctx, vec![Event::Text("t".into())]);
+    tap(&mut app, &ctx, Key::Escape);
+    assert_eq!(app.recents().Len(Kind::Find), 1);
+    assert_eq!(app.recents().At(Kind::Find, 0).value, "text");
 }
 
 // Two rapid clicks on different rows must not open the second item.
@@ -910,6 +1249,14 @@ fn folder_preview_opens_the_clicked_unicode_match() {
     click(&mut app, &ctx, third);
     pane_label(&mut app, &ctx, "3 of 4");
     assert_eq!(app.viewing(), Some(path.as_path()));
+    assert_eq!(
+        app.recents().At(crate::history::Kind::File, 0).value,
+        path.to_str().unwrap()
+    );
+    assert_eq!(
+        app.recents().At(crate::history::Kind::Find, 0).value,
+        "needle"
+    );
 }
 
 #[test]
@@ -1110,6 +1457,10 @@ fn gui_image_selection_waits_for_space_to_preview() {
     frame(&mut app, &ctx, vec![key(Key::Escape, Modifiers::NONE)]);
     tree_labels(&mut app, &ctx);
     assert!(app.image.is_none() && tree_files(&app).is_empty());
+    assert_eq!(
+        app.recents().At(crate::history::Kind::File, 0).kind,
+        crate::history::Kind::Image
+    );
 }
 
 fn tree_labels(app: &mut Explorer, ctx: &Context) -> Vec<(String, Pos2)> {

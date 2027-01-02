@@ -2,6 +2,7 @@
 mod icons;
 mod listing;
 mod navigation;
+mod recents;
 pub(crate) mod style;
 mod toolbar;
 mod tree;
@@ -15,10 +16,12 @@ use crate::{
     app::{Dialog, Explorer},
     browser::Sort,
     files::{self, Change, Entry, format_size},
+    history::Kind,
 };
 pub use icons::IconTheme;
 pub use listing::View;
 pub use navigation::places;
+pub(crate) use recents::history_input;
 use style::*;
 pub use style::{configure, window_icon};
 
@@ -81,8 +84,8 @@ impl Explorer {
             self.image_pane(ctx, &path);
             return;
         }
-        if let Some(editor) = &mut self.editor {
-            if editor.show(ctx) {
+        if let Some((editor, history)) = self.editor_with_history() {
+            if editor.show(ctx, history) {
                 self.editor = None;
                 self.refresh(ctx);
             } else if let Some(path) = editor.document_path().map(PathBuf::from)
@@ -186,7 +189,10 @@ impl Explorer {
     }
 
     fn image_pane(&mut self, ctx: &Context, path: &std::path::Path) {
-        let mut back = !self.preview.expanded() && ctx.input(|i| i.key_pressed(Key::Escape));
+        let mut back = !self.preview.expanded()
+            && !Popup::is_any_open(ctx)
+            && ctx.input(|i| i.key_pressed(Key::Escape));
+        let loaded = self.preview.loaded(path);
         CentralPanel::default()
             .frame(Frame::new().fill(WHITE).inner_margin(18))
             .show(ctx, |ui| {
@@ -205,6 +211,9 @@ impl Explorer {
                 ui.separator();
                 self.preview.show(ui, path);
             });
+        if !loaded && self.preview.loaded(path) {
+            self.recents().Visit(Kind::Image, path);
+        }
         if self.preview.saving() && ctx.input(|i| i.viewport().close_requested()) {
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
         }
@@ -229,11 +238,23 @@ impl Explorer {
         let Some(dialog) = &self.dialog else {
             return;
         };
-        let (title, action, color) = match dialog {
-            Dialog::Create => ("New folder", "Create", BLUE),
-            Dialog::Rename(_) => ("Rename item", "Rename", BLUE),
-            Dialog::Move(_) => ("Move to folder", "Move", BLUE),
-            Dialog::Trash(_) => ("Move to trash?", "Move to trash", RED),
+        let (title, action, color, kind) = match dialog {
+            Dialog::Create => ("New folder", "Create", BLUE, Some(Kind::Create)),
+            Dialog::Rename(_) => ("Rename item", "Rename", BLUE, Some(Kind::Rename)),
+            Dialog::Move(_) => ("Move to folder", "Move", BLUE, Some(Kind::Move)),
+            Dialog::Trash(_) => ("Move to trash?", "Move to trash", RED, None),
+        };
+        let trash = if let Dialog::Trash(paths) = dialog {
+            Some(if paths.len() == 1 {
+                format!(
+                    "“{}”",
+                    paths[0].file_name().unwrap_or_default().to_string_lossy()
+                )
+            } else {
+                count(paths.len())
+            })
+        } else {
+            None
         };
         let mut accept = false;
         let mut cancel = false;
@@ -243,28 +264,21 @@ impl Explorer {
                 ui.set_width(364.);
                 ui.heading(title);
                 ui.add_space(8.);
-                let valid = if let Dialog::Trash(paths) = dialog {
-                    let name = if paths.len() == 1 {
-                        format!(
-                            "“{}”",
-                            paths[0].file_name().unwrap_or_default().to_string_lossy()
-                        )
-                    } else {
-                        count(paths.len())
-                    };
+                let valid = if let Some(name) = trash {
                     ui.label(format!("This will move {name} to the system trash."));
                     true
                 } else {
-                    let edit = ui.add(
-                        TextEdit::singleline(&mut self.input)
-                            .desired_width(f32::INFINITY)
-                            .margin(8.),
-                    );
+                    let edit = ui
+                        .horizontal(|ui| {
+                            let (input, history) = self.dialog_input();
+                            history_input(ui, history, kind.unwrap(), input, "", 344.)
+                        })
+                        .inner;
                     if self.focus_name {
                         focus_all(ui, &edit, self.input.chars().count());
                         self.focus_name = false;
                     }
-                    let check = if matches!(dialog, Dialog::Move(_)) {
+                    let check = if kind == Some(Kind::Move) {
                         if self.input.is_empty() {
                             Err(std::io::Error::other("Enter the destination folder path."))
                         } else {
@@ -295,6 +309,10 @@ impl Explorer {
         if cancel || modal.should_close() {
             self.dialog = None;
         } else if accept {
+            if let Some(kind) = kind {
+                let (input, history) = self.dialog_input();
+                history.Remember(kind, input);
+            }
             let change = match self.dialog.take().unwrap() {
                 Dialog::Create => Change::NewFolder(self.input.clone()),
                 Dialog::Rename(path) => Change::Rename(path, self.input.clone()),

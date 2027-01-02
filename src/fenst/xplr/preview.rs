@@ -106,6 +106,10 @@ pub struct Preview {
 }
 
 impl Preview {
+    pub fn loaded(&self, path: &Path) -> bool {
+        self._path == path && self._loaded.is_some()
+    }
+
     pub fn expanded(&self) -> bool {
         self._expanded
     }

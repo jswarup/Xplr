@@ -1,4 +1,5 @@
 // navigation.rs --------------------------------------------------------------------------------------------------
+use super::recents::history_button;
 use super::*;
 
 // Navigation bar, address input, quick places and shortcuts.
@@ -35,6 +36,12 @@ impl Explorer {
             label(ui, area(54., top, w - 60., 46.), "Xplr", 20., INK);
             top += 46.;
         }
+        if let Some(item) =
+            history_button(ui, self.recents(), Kind::File, area(8., top, w - 16., 30.))
+        {
+            self.open_recent(ui.ctx(), item);
+        }
+        top += 34.;
         self.navigation_tree(ui, area(0., top, w, r.bottom() - top - 58.));
         let bottom = area(12., r.bottom() - 50., w - 24., 38.);
         line(
@@ -137,6 +144,19 @@ impl Explorer {
         let search = area(r.right() - search_width - 14., y, search_width, 34.);
         let address = area(x + 154., y, search.left() - x - 166., 34.);
         self.path_bar(ui, address);
+        if let Some(item) = history_button(
+            ui,
+            self.recents(),
+            Kind::Folder,
+            area(address.right() - 30., y + 3., 28., 28.),
+        ) {
+            if item.kind == Kind::Address {
+                self.address = Some(item.value);
+                self.focus_address = true;
+            } else {
+                self.visit(&ctx, PathBuf::from(item.value));
+            }
+        }
 
         let search_id = Id::new("search");
         let focused = ui.memory(|m| m.has_focus(search_id));
@@ -160,7 +180,7 @@ impl Explorer {
             )
         };
         let edit = ui.put(
-            area(search.left() + 34., y + 4., search.width() - 60., 26.),
+            area(search.left() + 34., y + 4., search.width() - 92., 26.),
             TextEdit::singleline(self.browser.query_mut())
                 .id(search_id)
                 .frame(false)
@@ -170,16 +190,29 @@ impl Explorer {
             focus_all(ui, &edit, self.browser.query().chars().count());
             self.focus_search = false;
         }
+        if super::recents::input_finished(&edit) {
+            self.remember_filter();
+        }
+        let selected = history_button(
+            ui,
+            self.recents(),
+            Kind::Filter,
+            area(search.right() - 30., y + 3., 28., 28.),
+        );
         let clear = !self.browser.query().is_empty()
             && icon_button(
                 ui,
-                area(search.right() - 29., y + 4., 26., 26.),
+                area(search.right() - 56., y + 4., 26., 26.),
                 ic::X,
                 "Clear search",
                 true,
                 false,
             );
-        if clear || (focused && ui.input(|i| i.key_pressed(Key::Escape))) {
+        if let Some(item) = selected {
+            *self.browser.query_mut() = item.value;
+            self.remember_filter();
+            self.browser.filter();
+        } else if clear || (focused && ui.input(|i| i.key_pressed(Key::Escape))) {
             self.browser.clear_query();
             self.browser.filter();
         } else if edit.changed() {
@@ -211,6 +244,7 @@ impl Explorer {
 
     fn path_bar(&mut self, ui: &mut Ui, r: Rect) {
         self.input_bg(ui, r, self.address.is_some());
+        let r = r.with_max_x(r.right() - 31.);
         if let Some(value) = &mut self.address {
             let edit = ui.put(
                 r.shrink2(vec2(10., 6.)),

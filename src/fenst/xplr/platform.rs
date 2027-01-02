@@ -116,7 +116,7 @@ pub fn terminal(folder: &Path) -> io::Result<()> {
     }
 }
 
-fn preference_path(name: &str) -> Option<PathBuf> {
+pub fn preference_path(name: &str) -> Option<PathBuf> {
     Some(dirs::config_dir()?.join("Xplr").join(name))
 }
 
