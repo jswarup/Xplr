@@ -3,7 +3,100 @@ use super::*;
 
 // Toolbar commands, context menus and view options.
 
+// Pair the menu label with its icon and a drop-down arrow.
+fn menu_button(ui: &mut Ui, rect: Rect, icon: &str, text: &str) -> Response {
+    let response = ui.allocate_rect(rect, Sense::click());
+    if response.hovered() || Popup::is_id_open(ui.ctx(), Popup::default_response_id(&response)) {
+        ui.painter().rect_filled(rect, 4, HOVER);
+    }
+    centered(ui, rect.left_center() + vec2(16., 0.), icon, 18., BLUE);
+    centered(ui, rect.center() + vec2(3., 0.), text, 14., INK);
+    centered(
+        ui,
+        rect.right_center() - vec2(12., 0.),
+        ic::CARET_DOWN,
+        12.,
+        MUTED,
+    );
+    response
+}
+
 impl Explorer {
+    // Keep the same visibility controls in View and the sidebar options.
+    pub(super) fn visibility_options(&mut self, ui: &mut Ui) {
+        let mut extensions = self.extensions();
+        if ui
+            .checkbox(&mut extensions, "File name extensions")
+            .changed()
+        {
+            self.set_extensions(extensions);
+        }
+        let mut hidden = self.browser.show_hidden();
+        if ui.checkbox(&mut hidden, "Hidden items").changed() {
+            self.browser.set_show_hidden(hidden);
+        }
+    }
+
+    // Choose the layout independently of the command bar style.
+    pub(super) fn view_menu(&mut self, ui: &mut Ui) {
+        ui.set_min_width(204.);
+        for view in View::ALL {
+            if ui
+                .selectable_label(
+                    view == self.view(),
+                    format!("{}   {}", view.icon(), view.name()),
+                )
+                .clicked()
+            {
+                self.set_view(view);
+                ui.close();
+            }
+        }
+        ui.separator();
+        let mut compact = self.compact();
+        if ui.checkbox(&mut compact, "Compact view").changed() {
+            self.set_compact(compact);
+        }
+        self.visibility_options(ui);
+    }
+
+    // Offer the same ordering on the toolbar and the folder's context menu.
+    pub(super) fn sort_menu(&mut self, ui: &mut Ui) {
+        for (sort, name) in [
+            (Sort::Name, "Name"),
+            (Sort::Modified, "Date modified"),
+            (Sort::Kind, "Type"),
+            (Sort::Size, "Size"),
+        ] {
+            if self.browser.is_pc() && matches!(sort, Sort::Modified | Sort::Size) {
+                continue;
+            }
+            if ui
+                .selectable_label(self.browser.sort() == sort, name)
+                .clicked()
+            {
+                self.browser.sort_by(sort);
+                ui.close();
+            }
+        }
+        ui.separator();
+        for desc in [false, true] {
+            if ui
+                .selectable_label(
+                    self.browser.descending() == desc,
+                    if desc { "Descending" } else { "Ascending" },
+                )
+                .clicked()
+            {
+                if self.browser.descending() != desc {
+                    self.browser.sort_by(self.browser.sort());
+                }
+                ui.close();
+            }
+        }
+    }
+
+    // The ribbon and command bar share actions and menus at every window width.
     pub fn toolbar(&mut self, ui: &mut Ui, r: Rect) {
         let ctx = ui.ctx().clone();
         let n = self.browser.selected_count();
@@ -13,7 +106,7 @@ impl Explorer {
                 .browser
                 .entry(self.browser.first_selected().unwrap())
                 .folder;
-        let mut x = r.left() + 18.;
+        let mut x = r.left() + 12.;
         let y = r.center().y;
         if self.classic {
             ui.painter().rect_filled(r, 0, Color32::from_gray(246));
@@ -41,7 +134,7 @@ impl Explorer {
             (ic::NOTE, "Edit text", "F4", text_file),
             (ic::FILE_SEARCH, "Find text", "Ctrl+Shift+F", n <= 1),
         ];
-        let compact = r.width() < if self.classic { 866. } else { 688. };
+        let compact = r.width() < if self.classic { 960. } else { 780. };
         for (i, (icon, title, key, enabled)) in actions.into_iter().enumerate() {
             if pc && (n != 1 || !matches!(i, 7 | 8 | 10)) {
                 continue;
@@ -61,7 +154,12 @@ impl Explorer {
                     )
                     .on_hover_text(hint);
                 if enabled && res.hovered() {
-                    ui.painter().rect_filled(tile, 0, ACTIVE);
+                    ui.painter().rect_filled(tile, 2, ACTIVE);
+                }
+                if i == 0 || i == 5 || i == 8 {
+                    let divider = tile.right() + 3.;
+                    line(ui, pos2(divider, y - 23.), pos2(divider, y + 23.));
+                    x += 6.;
                 }
                 let color = if i == 5 { RED } else { BLUE };
                 centered(
@@ -80,24 +178,20 @@ impl Explorer {
                 );
                 x += width;
                 enabled && res.clicked()
-            } else if i == 0 && !compact {
-                let tile = area(x, y - 17., 118., 34.);
+            } else if i == 0 {
+                let tile = area(x, y - 17., 110., 34.);
                 let res = ui
                     .allocate_rect(tile, Sense::click())
                     .on_hover_cursor(CursorIcon::PointingHand)
                     .on_hover_text(hint);
-                ui.painter().rect_filled(
-                    tile,
-                    7,
-                    if res.hovered() {
-                        Color32::from_rgb(27, 77, 187)
-                    } else {
-                        BLUE
-                    },
-                );
-                centered(ui, tile.left_center() + vec2(20., 0.), icon, 18., WHITE);
-                centered(ui, tile.center() + vec2(11., 0.), title, 14., WHITE);
-                x += 132.;
+                if res.hovered() {
+                    ui.painter().rect_filled(tile, 4, HOVER);
+                }
+                centered(ui, tile.left_center() + vec2(18., 0.), icon, 20., BLUE);
+                centered(ui, tile.center() + vec2(11., 0.), title, 14., INK);
+                x += 116.;
+                line(ui, pos2(x, y - 11.), pos2(x, y + 11.));
+                x += 5.;
                 res.clicked()
             } else {
                 let clicked =
@@ -126,67 +220,16 @@ impl Explorer {
             }
         }
 
-        let right = r.right() - 18.;
-        let sort = area(right - 153., y - 16., 32., 32.);
-        let response = ui
-            .allocate_rect(sort, Sense::click())
-            .on_hover_text("Sort by");
-        centered(ui, sort.center(), ic::ARROWS_DOWN_UP, 18., INK);
-        Popup::menu(&response).show(|ui| {
-            for (sort, name) in [
-                (Sort::Name, "Name"),
-                (Sort::Modified, "Date modified"),
-                (Sort::Kind, "Type"),
-                (Sort::Size, "Size"),
-            ] {
-                if pc && matches!(sort, Sort::Modified | Sort::Size) {
-                    continue;
-                }
-                if ui
-                    .selectable_label(self.browser.sort() == sort, name)
-                    .clicked()
-                {
-                    self.browser.sort_by(sort);
-                    ui.close();
-                }
-            }
-            ui.separator();
-            for desc in [false, true] {
-                if ui
-                    .selectable_label(
-                        self.browser.descending() == desc,
-                        if desc { "Descending" } else { "Ascending" },
-                    )
-                    .clicked()
-                {
-                    if self.browser.descending() != desc {
-                        self.browser.sort_by(self.browser.sort());
-                    }
-                    ui.close();
-                }
-            }
-        });
-        ui.painter().rect_filled(
-            area(right - 115., y - 18., 72., 36.),
-            if self.classic { 0 } else { 8 },
-            PALE,
-        );
-        for (grid, icon, hint, x) in [
-            (false, ic::LIST, "List view", right - 113.),
-            (true, ic::SQUARES_FOUR, "Grid view", right - 79.),
-        ] {
-            if icon_button(
-                ui,
-                area(x, y - 16., 34., 32.),
-                icon,
-                hint,
-                true,
-                self.grid == grid,
-            ) {
-                self.grid = grid;
-                self.browser.reveal_cursor_or_start();
-            }
-        }
+        let right = r.right() - 12.;
+        let sort = area(right - 228., y - 17., 90., 34.);
+        let response = menu_button(ui, sort, ic::ARROWS_DOWN_UP, "Sort");
+        Popup::menu(&response).show(|ui| self.sort_menu(ui));
+        let view = area(right - 136., y - 17., 92., 34.);
+        let response = menu_button(ui, view, self.view().icon(), "View");
+        Popup::menu(&response)
+            .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
+            .show(|ui| self.view_menu(ui));
+        line(ui, pos2(right - 39., y - 11.), pos2(right - 39., y + 11.));
         let info = area(right - 32., y - 16., 32., 32.);
         let response = ui
             .allocate_rect(info, Sense::click())

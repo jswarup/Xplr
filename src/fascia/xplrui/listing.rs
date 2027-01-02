@@ -1,7 +1,77 @@
 // listing.rs -----------------------------------------------------------------------------------------------------
 use super::*;
 
-// Folder listing table and grid views.
+// Folder layouts share one virtualized list and selection model.
+
+/// The layout used for the contents of the current folder.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum View {
+    Large,
+    Medium,
+    List,
+    #[default]
+    Details,
+    Tiles,
+}
+
+impl View {
+    pub const ALL: [Self; 5] = [
+        Self::Large,
+        Self::Medium,
+        Self::List,
+        Self::Details,
+        Self::Tiles,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Large => "Large icons",
+            Self::Medium => "Medium icons",
+            Self::List => "List",
+            Self::Details => "Details",
+            Self::Tiles => "Tiles",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|view| view.name() == name.trim())
+    }
+
+    pub(super) fn icon(self) -> &'static str {
+        match self {
+            Self::Large => ic::SQUARES_FOUR,
+            Self::Medium => ic::GRID_FOUR,
+            Self::List => ic::LIST,
+            Self::Details => ic::TABLE,
+            Self::Tiles => ic::ROWS,
+        }
+    }
+
+    // Minimum cell width, row height and icon size in logical pixels.
+    fn dimensions(self, compact: bool) -> (f32, f32, f32) {
+        match self {
+            Self::Large => (144., 126., 68.),
+            Self::Medium => (112., 94., 44.),
+            Self::Tiles => (250., 66., 40.),
+            Self::List | Self::Details => {
+                let width = if self == Self::List {
+                    214.
+                } else {
+                    f32::INFINITY
+                };
+                if compact {
+                    (width, 24., 16.)
+                } else {
+                    (width, 34., 20.)
+                }
+            }
+        }
+    }
+}
+
+//-------------------------------------------------------------------------------------------------
 
 fn columns(r: Rect, pc: bool) -> Vec<(Rect, Sort, &'static str)> {
     if pc {
@@ -39,33 +109,44 @@ fn columns(r: Rect, pc: bool) -> Vec<(Rect, Sort, &'static str)> {
 }
 
 impl Explorer {
+    // Only shorten the display label. Commands and tooltips retain the full name.
+    pub(super) fn display_name<'a>(&self, entry: &'a Entry) -> &'a str {
+        if !self.extensions()
+            && !entry.folder
+            && let Some((stem, ext)) = entry.name.rsplit_once('.')
+            && !stem.is_empty()
+            && !ext.is_empty()
+        {
+            return stem;
+        }
+        &entry.name
+    }
+
+    // A plain click selects. Opening and previewing remain separate commands.
     pub(super) fn file_click(&mut self, ui: &Ui, res: &Response, pos: usize) {
         if res.clicked() {
             let m = ui.input(|i| i.modifiers);
+            // egui counts quick clicks across different rows as a double click.
+            let same_item = self.browser.selected_count() == 1 && self.browser.is_selected(pos);
             self.browser.select(pos, m.command, m.shift);
-            if !m.command && !m.shift && !self.browser.entry(pos).folder {
-                self.view_selected();
+            if !m.command && !m.shift {
+                if self.click_preview() && !self.browser.entry(pos).folder {
+                    self.view_selected();
+                } else if same_item && (res.double_clicked() || res.triple_clicked()) {
+                    self.open(ui.ctx(), pos);
+                }
             }
         } else if res.secondary_clicked() && !self.browser.is_selected(pos) {
             self.browser.select(pos, false, false);
-        }
-        if res.double_clicked() && self.viewing().is_none() {
-            self.open(ui.ctx(), pos);
         }
     }
 
     pub fn listing(&mut self, ui: &mut Ui, mut r: Rect) {
         let ctx = ui.ctx().clone();
         let classic = self.classic;
-        if !self.grid {
-            let header = area(
-                r.left(),
-                r.top(),
-                r.width(),
-                if classic { 30. } else { 38. },
-            );
-            ui.painter()
-                .rect_filled(header, 0, if classic { WHITE } else { PALE });
+        let view = self.view();
+        if view == View::Details {
+            let header = area(r.left(), r.top(), r.width(), 30.);
             line(ui, header.left_bottom(), header.right_bottom());
             for (col, field, title) in columns(header, self.browser.is_pc()) {
                 let sorted = field == self.browser.sort();
@@ -82,6 +163,13 @@ impl Explorer {
                 let res = ui
                     .allocate_rect(col, Sense::click())
                     .on_hover_cursor(CursorIcon::PointingHand);
+                if res.hovered() {
+                    ui.painter().rect_filled(col, 0, HOVER);
+                }
+                if field != Sort::Name {
+                    let x = col.left() - 6.;
+                    line(ui, pos2(x, col.top() + 4.), pos2(x, col.bottom() - 4.));
+                }
                 if res.clicked() {
                     self.browser.sort_by(field);
                 }
@@ -89,18 +177,6 @@ impl Explorer {
             }
             r.min.y = header.bottom();
         }
-        self.columns = if self.grid {
-            (r.width() / 140.).floor().max(1.) as usize
-        } else {
-            1
-        };
-        let cols = self.columns;
-        let total = self.browser.visible_len();
-        let height = match (self.grid, classic) {
-            (true, _) => 120.,
-            (_, true) => 30.,
-            _ => 43.,
-        };
         let mut list = ui.new_child(UiBuilder::new().max_rect(r));
         list.spacing_mut().item_spacing.y = 0.;
         let background = list.interact(r, Id::new("empty"), Sense::click());
@@ -108,6 +184,10 @@ impl Explorer {
             self.browser.clear();
         }
         background.context_menu(|ui| {
+            ui.set_min_width(160.);
+            ui.menu_button("View", |ui| self.view_menu(ui));
+            ui.menu_button("Sort by", |ui| self.sort_menu(ui));
+            ui.separator();
             if self.browser.is_pc() {
                 if ui.button("Refresh").clicked() {
                     self.refresh(&ctx);
@@ -140,6 +220,15 @@ impl Explorer {
                 ui.close();
             }
         });
+        // The context menu can change visibility and layout during this frame.
+        if view != self.view() {
+            ui.ctx().request_discard("Folder layout changed");
+            return;
+        }
+        let (width, height, icon) = view.dimensions(self.compact());
+        self.columns = (r.width() / width).floor().max(1.) as usize;
+        let cols = self.columns;
+        let total = self.browser.visible_len();
         if total == 0 {
             if !self.busy() && self.error.is_none() {
                 let empty = self.browser.query().is_empty();
@@ -214,7 +303,7 @@ impl Explorer {
                             if self.browser.is_selected(pos) {
                                 ACTIVE
                             } else {
-                                PALE
+                                HOVER
                             },
                         );
                     }
@@ -224,22 +313,48 @@ impl Explorer {
                         .as_ref()
                         .is_some_and(|c| c.cut && c.paths.contains(&entry.path));
                     let color = if cut || entry.hidden { MUTED } else { INK };
-                    if self.grid {
+                    let title = self.display_name(entry);
+                    if matches!(view, View::Large | View::Medium) {
                         self.icon_theme
-                            .item(ui, rect.center() - vec2(0., 12.), 50., entry);
-                        let name = rect.shrink2(vec2(12., 0.)).with_min_y(rect.bottom() - 44.);
+                            .item(ui, rect.center() - vec2(0., 14.), icon, entry);
+                        let name = rect.shrink2(vec2(10., 0.)).with_min_y(rect.bottom() - 36.);
                         let text_width = ui
                             .painter()
-                            .layout_no_wrap(entry.name.clone(), FontId::proportional(14.), color)
+                            .layout_no_wrap(title.into(), FontId::proportional(14.), color)
                             .size()
                             .x;
                         label(
                             ui,
                             name.translate(vec2(((name.width() - text_width) * 0.5).max(0.), 0.)),
-                            &entry.name,
+                            title,
                             14.,
                             color,
                         );
+                    } else if matches!(view, View::List | View::Tiles) {
+                        self.icon_theme.item(
+                            ui,
+                            rect.left_center() + vec2(16. + icon / 2., 0.),
+                            icon,
+                            entry,
+                        );
+                        let text = rect
+                            .with_min_x(rect.left() + 26. + icon)
+                            .with_max_x(rect.right() - 10.);
+                        if view == View::Tiles {
+                            label(ui, text.translate(vec2(0., -10.)), title, 14., color);
+                            let meta = entry
+                                .size
+                                .map(|size| format!("{}  ·  {}", entry.kind, format_size(size)));
+                            label(
+                                ui,
+                                text.translate(vec2(0., 10.)),
+                                meta.as_deref().unwrap_or(&entry.kind),
+                                13.,
+                                MUTED,
+                            );
+                        } else {
+                            label(ui, text, title, 14., color);
+                        }
                     } else {
                         for (mut cell, field, _) in columns(rect, self.browser.is_pc()) {
                             match field {
@@ -247,11 +362,11 @@ impl Explorer {
                                     self.icon_theme.item(
                                         ui,
                                         cell.left_center() + vec2(12., 0.),
-                                        if classic { 19. } else { 24. },
+                                        icon,
                                         entry,
                                     );
-                                    cell.min.x += if classic { 31. } else { 37. };
-                                    label(ui, cell, &entry.name, 14., color);
+                                    cell.min.x += 30.;
+                                    label(ui, cell, title, 14., color);
                                 }
                                 Sort::Modified => label(ui, cell, &entry.date, 13., MUTED),
                                 Sort::Kind => label(ui, cell, &entry.kind, 13., MUTED),

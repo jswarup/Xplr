@@ -1,5 +1,5 @@
 // app.rs ---------------------------------------------------------------------------------------------------------
-use eframe::egui::{Context, Event, Key};
+use eframe::egui::{Context, Event, Key, PointerButton};
 use std::{
     io,
     path::{Path, PathBuf},
@@ -10,7 +10,7 @@ use std::{
 use crate::{
     browser::{Browser, Travel},
     files::{self, Change, Clipboard, Entry},
-    ui::places,
+    ui::{View, places},
 };
 
 // Shared desktop application state, background file loading and command coordination.
@@ -38,7 +38,11 @@ pub struct Explorer {
     pub editor: Option<crate::editor::Editor>,
     pub browser: Browser,
     pub places: Vec<(&'static str, String, PathBuf)>,
-    pub grid: bool,
+    _view: View,
+    _drive_view: View,
+    _compact: bool,
+    _extensions: bool,
+    _click_preview: bool,
     pub columns: usize,
     pub tree: crate::tree::FolderTree,
     pub quick_access: bool,
@@ -58,13 +62,20 @@ pub struct Explorer {
 
 impl Explorer {
     pub fn new(ctx: &Context, folder: PathBuf) -> Self {
+        let mut browser = Browser::new(folder);
+        browser.set_show_hidden(crate::platform::browse_flag("hidden"));
         let mut app = Self {
             classic: crate::platform::classic(),
             icon_theme: crate::ui::IconTheme::from_id(&crate::platform::icon_theme()),
             editor: None,
-            browser: Browser::new(folder),
+            browser,
             places: places(),
-            grid: false,
+            _view: View::from_name(&crate::platform::preference("view")).unwrap_or_default(),
+            _drive_view: View::from_name(&crate::platform::preference("drive-view"))
+                .unwrap_or(View::Tiles),
+            _compact: crate::platform::browse_flag("compact"),
+            _extensions: crate::platform::browse_flag("extensions"),
+            _click_preview: crate::platform::browse_flag("click-preview"),
             columns: 1,
             tree: Default::default(),
             quick_access: crate::platform::quick_access(),
@@ -87,6 +98,61 @@ impl Explorer {
 
     pub fn busy(&self) -> bool {
         self.pending.is_some()
+    }
+
+    pub fn view(&self) -> View {
+        if self.browser.is_pc() {
+            self._drive_view
+        } else {
+            self._view
+        }
+    }
+
+    pub fn set_view(&mut self, view: View) {
+        if self.browser.is_pc() {
+            self._drive_view = view;
+        } else {
+            self._view = view;
+        }
+        self.browser.reveal_cursor_or_start();
+    }
+
+    pub fn compact(&self) -> bool {
+        self._compact
+    }
+
+    pub fn set_compact(&mut self, compact: bool) {
+        self._compact = compact;
+        self.browser.reveal_cursor_or_start();
+    }
+
+    pub fn extensions(&self) -> bool {
+        self._extensions
+    }
+
+    pub fn set_extensions(&mut self, show: bool) {
+        self._extensions = show;
+    }
+
+    pub fn click_preview(&self) -> bool {
+        self._click_preview
+    }
+
+    pub fn set_click_preview(&mut self, enabled: bool) {
+        self._click_preview = enabled;
+    }
+
+    // Compare choices across a frame without saving defaults just because the user navigated.
+    fn browse_preferences(&self) -> [(&'static str, &'static str); 6] {
+        let flag = |enabled| if enabled { "on" } else { "off" };
+        [
+            ("view", self._view.name()),
+            ("drive-view", self._drive_view.name()),
+            ("compact", flag(self.compact())),
+            ("extensions", flag(self.extensions())),
+            ("hidden", flag(self.browser.show_hidden())),
+            ("click-preview", flag(self.click_preview())),
+        ]
     }
 
     fn load(&mut self, ctx: &Context, folder: PathBuf, travel: Travel, change: Option<Change>) {
@@ -431,6 +497,13 @@ impl Explorer {
                 break;
             }
             match event {
+                Event::PointerButton {
+                    button: button @ (PointerButton::Extra1 | PointerButton::Extra2),
+                    pressed: true,
+                    ..
+                } => {
+                    self.history(ctx, button == PointerButton::Extra1);
+                }
                 Event::Copy if !editing && ctx.input(|i| i.modifiers.shift) => self.copy_path(ctx),
                 Event::Copy | Event::Cut if !editing => self.copy(ctx, matches!(event, Event::Cut)),
                 Event::Paste(text) if !editing => {
@@ -449,7 +522,7 @@ impl Explorer {
                     repeat,
                     ..
                 } => {
-                    if m.command && key == Key::L {
+                    if (m.command && key == Key::L) || (m.alt && key == Key::D) {
                         self.edit_address();
                         continue;
                     }
@@ -483,8 +556,8 @@ impl Explorer {
                         Key::ArrowUp if m.alt => self.up(ctx),
                         Key::ArrowUp => self.browser.step(-step, m.shift),
                         Key::ArrowDown => self.browser.step(step, m.shift),
-                        Key::ArrowLeft if self.grid => self.browser.step(-1, m.shift),
-                        Key::ArrowRight if self.grid => self.browser.step(1, m.shift),
+                        Key::ArrowLeft if self.columns > 1 => self.browser.step(-1, m.shift),
+                        Key::ArrowRight if self.columns > 1 => self.browser.step(1, m.shift),
                         Key::Space if m.is_none() => self.view_selected(),
                         Key::Enter if self.browser.selected_count() == 1 => {
                             self.open(ctx, self.browser.first_selected().unwrap())
@@ -521,7 +594,16 @@ fn clipboard_text(paths: &[PathBuf]) -> String {
 
 impl eframe::App for Explorer {
     fn update(&mut self, ctx: &Context, _: &mut eframe::Frame) {
+        let previous = self.browse_preferences();
         self.draw(ctx);
+        // Only explicit changes override Explorer's defaults on future launches.
+        for ((_, before), (key, after)) in previous.into_iter().zip(self.browse_preferences()) {
+            if before != after
+                && let Err(err) = crate::platform::save_preference(key, after)
+            {
+                self.error = Some(err.to_string());
+            }
+        }
     }
 }
 

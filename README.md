@@ -16,11 +16,16 @@ With no argument, Xplr starts at **This PC** on Windows or **/** on macOS and Li
 
 ## Browse and manage files
 
+Try opening **Documents** under **Quick access** on the left. Click a text file once. Its row is highlighted and the folder stays open. Press **Space** to read the file in Xplr, then **Escape** to return to the folder. Double-click a file to open it in its default application or double-click a folder to go inside.
+
+- Open **View** to choose **Details**, **List**, **Tiles**, **Medium icons** or **Large icons**. Try **Details** to see file sizes, then use **Sort → Size**. The two buttons at the bottom right switch between Details and Large icons. Xplr remembers a separate layout for **This PC**, which starts in Tiles.
+- Use **View → Compact view** for shorter rows in Details, List and the folder tree. **Hidden items** shows hidden entries. **File name extensions** controls whether a name like `notes.txt` appears as `notes.txt` or `notes`. Search and rename always use the full name. Windows supplies the initial choices for these three settings. Changes are saved in Xplr and leave Windows settings alone.
+- Right-click empty space in a folder to reach **View** and **Sort by**. Click a folder name in the address bar to go back to that folder. The Back and Forward buttons on a mouse also work.
 - Use **Options** at the bottom left to switch between the Windows 11 command bar and Windows 10 ribbon. The choice is saved under the platform configuration directory in `Xplr/appearance`. Narrow windows use compact buttons.
 - Choose **Options → File icon theme** to preview **Xplr** (the default), **Paper** (folded pages), **Labels** (short file extensions) or **Ink** (monochrome symbols). Xplr draws the icons offline in the tree, list and grid. It saves your choice in `Xplr/file-icon-theme`. If a saved theme is unavailable, Xplr uses the default.
-- Click a folder in the left tree to list its contents on the right. Use the chevrons to expand or collapse branches without changing the open folder. Drag the divider to resize the tree. **Options → Show Quick Access** adds common folders above the root. This setting is off by default and saved between sessions.
-- Click a text file or image to view it on the right. While viewing, the current folder in the tree also lists its immediate files, including siblings outside the filename filter. The hidden-items setting still applies. Click a sibling to switch files. Use **Back**, Escape or the current folder to return to the list. Save unsaved text changes before switching, or use Back to discard them.
-- Double-click a folder in the list to enter it. Right-click a file for commands including **Open** in its default application. Use the information button for properties. Ctrl/Command-click and Shift-click select files without opening a preview.
+- Click a folder in the left tree to list its contents on the right. Use the chevrons to expand or collapse branches without changing the open folder. Drag the divider to resize the tree. **Options → Show Quick Access** controls the common folders above the root. This setting is on by default and saved between sessions.
+- To preview a text file or image with one click, enable **Options → Preview files on single click**. While previewing, the current folder in the tree also lists its immediate files, including files outside the filename filter. The hidden-items setting still applies. Click another file there to switch previews. Use **Back**, Escape or the current folder to return to the list. Save unsaved text changes before switching, or use Back to discard them.
+- Right-click a file for commands including **Open** in its default application. Use the information button for properties.
 - Click an image to enlarge it. Use **Rotate left**, **Rotate right** and **Save PNG copy** to export the rotated image beside the original. The copy uses the full-resolution image loaded for the preview, even if another application changes the original. Xplr will not overwrite an existing copy. PNG, JPEG, GIF, WebP, BMP, TIFF and ICO are supported, with still previews and size limits.
 - The terminal button opens the selected folder or the current folder. On Linux, a supported terminal emulator must be installed.
 - Use Ctrl for individual selection and Shift for a range. On macOS, use Command for Ctrl shortcuts.
@@ -31,7 +36,7 @@ With no argument, Xplr starts at **This PC** on Windows or **/** on macOS and Li
 | Space | Preview the selected text file or image |
 | Enter | Enter the selected folder or open the file in its default application |
 | Alt+Left, Alt+Right, Alt+Up | Go back, forward or up |
-| Ctrl+L | Edit the path |
+| Ctrl+L or Alt+D | Edit the path |
 | Ctrl+F | Filter names in the current folder |
 | Ctrl+Shift+F or Ctrl+H | Find and replace in the selected file or folder, or the current folder when nothing is selected |
 | Ctrl+Shift+N | Create a folder |

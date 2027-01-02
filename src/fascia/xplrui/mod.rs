@@ -17,6 +17,7 @@ use crate::{
     files::{self, Change, Entry, format_size},
 };
 pub use icons::IconTheme;
+pub use listing::View;
 pub use navigation::places;
 use style::*;
 pub use style::{configure, window_icon};
@@ -44,13 +45,27 @@ impl Explorer {
     pub fn draw(&mut self, ctx: &Context) {
         self.poll();
         if self.editor.is_none() && self.image.is_none() {
-            self.shortcuts(ctx);
+            if !Popup::is_any_open(ctx) {
+                self.shortcuts(ctx);
+            }
+            let tools = if self.classic { 72. } else { 48. };
+            TopBottomPanel::top("commands")
+                .exact_height(52. + tools)
+                .frame(Frame::NONE.fill(WHITE))
+                .show(ctx, |ui| {
+                    if self.busy() || self.dialog.is_some() {
+                        ui.disable();
+                    }
+                    let r = ui.max_rect();
+                    self.navigation(ui, r.with_max_y(r.top() + 52.));
+                    self.toolbar(ui, r.with_min_y(r.top() + 52.));
+                });
         }
         let max_side = (ctx.content_rect().width() - 560.).clamp(162., 520.);
         SidePanel::left("folders")
             .default_width(240.)
             .width_range(162.0..=max_side)
-            .frame(Frame::NONE.fill(PALE))
+            .frame(Frame::NONE.fill(WHITE))
             .show(ctx, |ui| {
                 if self.busy()
                     || self.dialog.is_some()
@@ -84,17 +99,13 @@ impl Explorer {
             .show(ctx, |ui| {
                 let rect = ui.max_rect();
                 let w = rect.right();
-                let h = rect.height();
                 let side = rect.left();
                 let mut main = ui.new_child(UiBuilder::new().max_rect(rect));
                 if self.busy() || self.dialog.is_some() {
                     main.disable();
                 }
-                self.navigation(&mut main, area(side, 0., w - side, 66.));
-                let tools = if self.classic { 76. } else { 56. };
-                self.toolbar(&mut main, area(side, 66., w - side, tools));
-                let bottom = h - 34.;
-                let base = 66. + tools;
+                let bottom = rect.bottom() - 34.;
+                let base = rect.top();
                 let top = if self.error.is_some() {
                     base + 44.
                 } else {
@@ -139,7 +150,7 @@ impl Explorer {
                 if self.browser.has_selection() {
                     status += &format!("     •     {} selected", self.browser.selected_count());
                 }
-                label(ui, bar.shrink2(vec2(22., 0.)), &status, 13., MUTED);
+                label(ui, area(side + 16., bottom, 210., 34.), &status, 13., INK);
                 let note = if self.busy() {
                     self.status.into()
                 } else if let Some(c) = &self.clipboard {
@@ -151,13 +162,25 @@ impl Explorer {
                 } else {
                     String::new()
                 };
-                ui.painter().text(
-                    bar.right_center() - vec2(20., 0.),
-                    Align2::RIGHT_CENTER,
-                    note,
-                    FontId::proportional(13.),
+                label(
+                    ui,
+                    area(side + 230., bottom, bar.width() - 316., 34.),
+                    &note,
+                    13.,
                     BLUE,
                 );
+                for (view, x) in [(View::Details, w - 72.), (View::Large, w - 40.)] {
+                    if icon_button(
+                        &mut main,
+                        area(x, bottom + 3., 30., 28.),
+                        view.icon(),
+                        view.name(),
+                        true,
+                        self.view() == view,
+                    ) {
+                        self.set_view(view);
+                    }
+                }
             });
         self.show_dialog(ctx);
     }

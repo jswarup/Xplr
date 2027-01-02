@@ -117,13 +117,10 @@ impl Browser {
         self._show_hidden
     }
 
-    pub fn show_hidden_mut(&mut self) -> &mut bool {
-        &mut self._show_hidden
-    }
-
-    #[cfg(test)]
+    // Keep selected entries that remain visible when the user changes the view.
     pub fn set_show_hidden(&mut self, show: bool) {
         self._show_hidden = show;
+        self.refilter_selection();
     }
 
     pub fn sort(&self) -> Sort {
@@ -257,13 +254,18 @@ impl Browser {
             matches!(field, Sort::Modified | Sort::Size)
         };
         self._sort = field;
+        self.sort_entries();
+        self.refilter_selection();
+    }
+
+    // The old visible positions still identify the selected entries until filter runs.
+    fn refilter_selection(&mut self) {
         // Entry indexes remain stable until the next folder load.
         let selected: BTreeMap<_, _> = self
             ._selected
             .iter()
             .map(|&pos| (self._visible[pos], self.mark(pos)))
             .collect();
-        self.sort_entries();
         self.filter();
         if !selected.is_empty() {
             self.restore_matching(selected.len(), |index, _| selected.get(&index).copied());

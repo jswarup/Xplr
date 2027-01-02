@@ -120,17 +120,59 @@ fn preference_path(name: &str) -> Option<PathBuf> {
     Some(dirs::config_dir()?.join("Xplr").join(name))
 }
 
-fn preference(name: &str) -> String {
+pub fn preference(name: &str) -> String {
     preference_path(name)
         .and_then(|path| fs::read_to_string(path).ok())
         .unwrap_or_default()
 }
 
-fn save_preference(name: &str, value: &str) -> io::Result<()> {
+pub fn save_preference(name: &str, value: &str) -> io::Result<()> {
     let path =
         preference_path(name).ok_or_else(|| io::Error::other("Settings folder unavailable"))?;
     fs::create_dir_all(path.parent().unwrap())?;
     fs::write(path, value)
+}
+
+// Read Explorer's defaults once at startup. Only Xplr's own settings are writable.
+#[cfg(windows)]
+fn explorer_flag(name: &str, enabled: u32) -> bool {
+    use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
+    let name: Vec<_> = name.encode_utf16().chain([0]).collect();
+    let mut value = 0u32;
+    let mut size = size_of::<u32>() as u32;
+    // Both strings are nul-terminated. The API can write at most one DWORD into value.
+    let result = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            windows_sys::w!(r"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced"),
+            name.as_ptr(),
+            RRF_RT_REG_DWORD,
+            std::ptr::null_mut(),
+            std::ptr::from_mut(&mut value).cast(),
+            &mut size,
+        )
+    };
+    result == 0 && value == enabled
+}
+
+// Other platforms keep the desktop app's original visibility and spacing defaults.
+#[cfg(not(windows))]
+fn explorer_flag(_: &str, _: u32) -> bool {
+    false
+}
+
+// Explicit local choices take precedence over the system defaults.
+pub fn browse_flag(name: &str) -> bool {
+    match preference(name).trim() {
+        "on" => true,
+        "off" => false,
+        _ => match name {
+            "compact" => explorer_flag("UseCompactMode", 1),
+            "hidden" => explorer_flag("Hidden", 1),
+            "extensions" => !explorer_flag("HideFileExt", 1),
+            _ => false,
+        },
+    }
 }
 
 pub fn classic() -> bool {
@@ -140,7 +182,7 @@ pub fn save_style(classic: bool) -> io::Result<()> {
     save_preference("appearance", if classic { "10" } else { "11" })
 }
 pub fn quick_access() -> bool {
-    preference("quick-access") == "on"
+    preference("quick-access") != "off"
 }
 pub fn save_quick_access(enabled: bool) -> io::Result<()> {
     save_preference("quick-access", if enabled { "on" } else { "off" })

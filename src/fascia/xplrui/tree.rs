@@ -10,7 +10,7 @@ impl Explorer {
         self.tree.sync(ui.ctx(), &self.browser, active.as_deref());
         let mut tree = ui.new_child(UiBuilder::new().max_rect(r));
         tree.spacing_mut().item_spacing = Vec2::ZERO;
-        let height = if self.classic { 28. } else { 34. };
+        let height = if self.compact() { 24. } else { 32. };
         let shortcuts = if self.quick_access {
             1 + self.places.len()
         } else {
@@ -44,7 +44,14 @@ impl Explorer {
                     ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
                 if i < shortcuts {
                     if i == 0 {
-                        label(ui, row.shrink2(vec2(18., 0.)), "QUICK ACCESS", 11., MUTED);
+                        centered(ui, row.left_center() + vec2(23., 0.), ic::STAR, 17., BLUE);
+                        label(
+                            ui,
+                            row.with_min_x(row.left() + 40.),
+                            "Quick access",
+                            14.,
+                            INK,
+                        );
                     } else {
                         let (icon, name, path) = &self.places[i - 1];
                         let res = ui
@@ -59,8 +66,8 @@ impl Explorer {
                             ui.painter()
                                 .rect_filled(row.shrink2(vec2(7., 1.)), 6, HOVER);
                         }
-                        centered(ui, row.left_center() + vec2(33., 0.), icon, 17., MUTED);
-                        label(ui, row.with_min_x(row.left() + 52.), name, 14., INK);
+                        centered(ui, row.left_center() + vec2(43., 0.), icon, 17., BLUE);
+                        label(ui, row.with_min_x(row.left() + 60.), name, 14., INK);
                         if res.clicked() {
                             visit = Some(path.clone());
                         }
@@ -173,7 +180,7 @@ impl Explorer {
                         label(
                             ui,
                             text_rect,
-                            &file.name,
+                            self.display_name(file),
                             13.,
                             if selected {
                                 BLUE

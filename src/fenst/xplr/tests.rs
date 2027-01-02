@@ -110,7 +110,6 @@ fn history_filter_multi_selection_and_sort() {
     assert_eq!(browser.forward(), &[root.join("sub")]);
     assert!(browser.query().is_empty());
     browser.set_show_hidden(true);
-    browser.filter();
     assert_eq!(browser.visible_len(), 4);
 }
 
@@ -668,6 +667,11 @@ fn make_app(path: &Path) -> (Context, Explorer) {
     let mut app = Explorer::new(&ctx, path.to_owned());
     app.classic = false;
     app.quick_access = false;
+    app.set_view(ui::View::Details);
+    app.set_compact(false);
+    app.set_extensions(true);
+    app.set_click_preview(false);
+    app.browser.set_show_hidden(false);
     app.icon_theme = ui::IconTheme::Xplr;
     ready(&mut app);
     frame(&mut app, &ctx, vec![]);
@@ -697,19 +701,159 @@ fn pane_label(app: &mut Explorer, ctx: &Context, text: &str) -> Pos2 {
     }
 }
 
+// Two rapid clicks on different rows must not open the second item.
 #[test]
-fn arrows_select_and_space_previews_in_list_and_grid() {
+fn gui_open_requires_two_clicks_on_the_same_folder() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let second = root.join("second");
+    fs::create_dir(root.join("first")).unwrap();
+    fs::create_dir(&second).unwrap();
+    let (ctx, mut app) = make_app(root);
+    let one = pane_label(&mut app, &ctx, "first");
+    let two = pane_label(&mut app, &ctx, "second");
+    click(&mut app, &ctx, one);
+    click(&mut app, &ctx, two);
+    assert!(!app.busy());
+    assert_eq!(app.browser.folder(), root);
+    assert_eq!(app.browser.selection(), std::slice::from_ref(&second));
+    click(&mut app, &ctx, two);
+    ready(&mut app);
+    assert_eq!(app.browser.folder(), second);
+    for (button, path) in [
+        (PointerButton::Extra1, root),
+        (PointerButton::Extra2, second.as_path()),
+    ] {
+        frame(
+            &mut app,
+            &ctx,
+            vec![Event::PointerButton {
+                pos: Pos2::ZERO,
+                button,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            }],
+        );
+        ready(&mut app);
+        assert_eq!(app.browser.folder(), path);
+    }
+}
+
+// Drive actual menu controls and the status bar without writing user preferences.
+#[test]
+fn gui_view_controls_keep_selection_and_file_identity() {
+    let dir = tempdir().unwrap();
+    let file = dir.path().join("budget.2026.csv");
+    fs::write(&file, "2026").unwrap();
+    fs::create_dir(dir.path().join("folder.v1")).unwrap();
+    fs::write(dir.path().join(".hidden"), "").unwrap();
+    let (ctx, mut app) = make_app(dir.path());
+    let choose = |app: &mut Explorer, label: &str| {
+        let pos = pane_label(app, &ctx, label);
+        click(app, &ctx, pos);
+    };
+    choose(&mut app, "budget.2026.csv");
+    choose(&mut app, "View");
+    choose(&mut app, "Tiles");
+    assert_eq!(app.view(), ui::View::Tiles);
+    assert_eq!(app.browser.selection(), std::slice::from_ref(&file));
+    choose(&mut app, "View");
+    choose(&mut app, "Compact view");
+    assert!(app.compact());
+    choose(&mut app, "File name extensions");
+    assert!(!app.extensions());
+    choose(&mut app, "Hidden items");
+    assert_eq!(app.browser.visible_len(), 3);
+    assert_eq!(app.browser.selection(), std::slice::from_ref(&file));
+    tap(&mut app, &ctx, Key::Escape);
+    click(&mut app, &ctx, pos2(1060., 703.));
+    assert_eq!(app.view(), ui::View::Details);
+    let output = ctx.run(RawInput::default(), |ctx| app.draw(ctx));
+    let has = |name: &str| {
+        output.shapes.iter().any(|shape| {
+        matches!(&shape.shape, Shape::Text(t) if t.pos.x > 240. && t.galley.text() == name)
+    })
+    };
+    assert!(has("budget.2026") && has(".hidden") && has("folder.v1"));
+    assert!(!has("budget.2026.csv"));
+    app.browser.set_query(".csv");
+    app.browser.filter();
+    assert_eq!(app.browser.visible_len(), 1);
+    assert_eq!(app.browser.entry(0).path, file);
+    click(&mut app, &ctx, pos2(1090., 703.));
+    assert_eq!(app.view(), ui::View::Large);
+}
+
+// Going up to This PC must not replace the layout chosen for a folder.
+#[cfg(windows)]
+#[test]
+fn gui_this_pc_and_folders_remember_separate_views() {
+    let dir = tempdir().unwrap();
+    let (ctx, mut app) = make_app(dir.path());
+    app.set_view(ui::View::List);
+    app.visit(&ctx, crate::platform::root());
+    ready(&mut app);
+    app.set_view(ui::View::Tiles);
+    app.history(&ctx, true);
+    ready(&mut app);
+    assert_eq!(app.view(), ui::View::List);
+    app.history(&ctx, false);
+    ready(&mut app);
+    assert_eq!(app.view(), ui::View::Tiles);
+    for view in ui::View::ALL {
+        assert_eq!(ui::View::from_name(view.name()), Some(view));
+    }
+    assert_eq!(ui::View::from_name("unknown"), None);
+}
+
+// Check both command bars at the minimum supported window size.
+#[test]
+fn gui_narrow_window_keeps_sort_and_view_accessible() {
+    let dir = tempdir().unwrap();
+    let (ctx, mut app) = make_app(dir.path());
+    let screen = Rect::from_min_size(Pos2::ZERO, vec2(740., 460.));
+    for classic in [false, true] {
+        app.classic = classic;
+        let draw = |app: &mut Explorer| {
+            ctx.run(
+                RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ctx| app.draw(ctx),
+            )
+        };
+        draw(&mut app);
+        let output = draw(&mut app);
+        for title in ["New folder", "Sort", "View", "Options"] {
+            assert!(
+                output.shapes.iter().any(|shape| {
+                    matches!(&shape.shape, Shape::Text(t) if t.galley.text() == title
+                    && screen.contains_rect(t.visual_bounding_rect())
+                    && shape.clip_rect.contains_rect(t.visual_bounding_rect()))
+                }),
+                "Missing {title}"
+            );
+        }
+    }
+}
+
+// Each layout uses its own column count for selection and preview.
+#[test]
+fn arrows_select_and_space_previews_in_all_layouts() {
     let dir = tempdir().unwrap();
     let root = dir.path();
     fs::write(root.join("a.txt"), "first").unwrap();
     image::RgbImage::new(4, 2).save(root.join("b.png")).unwrap();
     fs::write(root.join("c.txt"), "third").unwrap();
-    for (grid, next, previous) in [
-        (false, Key::ArrowDown, Key::ArrowUp),
-        (true, Key::ArrowRight, Key::ArrowLeft),
-    ] {
+    for view in ui::View::ALL {
         let (ctx, mut app) = make_app(root);
-        app.grid = grid;
+        app.set_view(view);
+        let (next, previous) = if view == ui::View::Details {
+            (Key::ArrowDown, Key::ArrowUp)
+        } else {
+            (Key::ArrowRight, Key::ArrowLeft)
+        };
         frame(&mut app, &ctx, vec![]);
         for name in ["a.txt", "b.png", "c.txt"] {
             frame(&mut app, &ctx, vec![key(next, Modifiers::NONE)]);
@@ -878,11 +1022,13 @@ fn gui_theme_previews_and_file_icons_follow_the_view() {
                 t.galley.job.sections[0].format.font_id.size == size * 0.55)
         })
     };
-    assert!(has_icon(&mut app, 24.));
+    assert!(has_icon(&mut app, 20.));
     app.classic = true;
-    assert!(has_icon(&mut app, 19.));
-    app.grid = true;
-    assert!(has_icon(&mut app, 50.));
+    assert!(has_icon(&mut app, 20.));
+    app.set_compact(true);
+    assert!(has_icon(&mut app, 16.));
+    app.set_view(ui::View::Large);
+    assert!(has_icon(&mut app, 68.));
     app.browser.select(0, false, false);
     app.edit();
     tree_pos(&mut app, &ctx, "main.RS");
@@ -905,8 +1051,10 @@ fn gui_click_keyboard_editor_and_grid() {
     let dir = tempdir().unwrap();
     fs::write(dir.path().join("notes.txt"), "one two").unwrap();
     let (ctx, mut app) = make_app(dir.path());
-    click(&mut app, &ctx, pos2(318., 180.));
+    let file = pane_label(&mut app, &ctx, "notes.txt");
+    click(&mut app, &ctx, file);
     assert_eq!(app.browser.selected_count(), 1);
+    assert!(app.viewing().is_none());
     frame(
         &mut app,
         &ctx,
@@ -922,20 +1070,23 @@ fn gui_click_keyboard_editor_and_grid() {
     frame(&mut app, &ctx, vec![]);
     app.editor = None;
     app.classic = true;
-    app.grid = true;
+    app.set_view(ui::View::Large);
 
     frame(&mut app, &ctx, vec![]);
     assert!(app.columns > 1);
 }
 
 #[test]
-fn gui_image_selection_opens_preview() {
+fn gui_image_selection_waits_for_space_to_preview() {
     let dir = tempdir().unwrap();
     image::RgbImage::new(64, 48)
         .save(dir.path().join("preview.png"))
         .unwrap();
     let (ctx, mut app) = make_app(dir.path());
-    click(&mut app, &ctx, pos2(312., 180.));
+    let file = pane_label(&mut app, &ctx, "preview.png");
+    click(&mut app, &ctx, file);
+    assert!(app.viewing().is_none());
+    tap(&mut app, &ctx, Key::Space);
     frame(&mut app, &ctx, vec![]);
     assert_eq!(app.image, Some(dir.path().join("preview.png")));
     let start = Instant::now();
@@ -1013,14 +1164,14 @@ fn root_and_optional_shortcuts() {
     let name = if cfg!(windows) { "This PC" } else { "/" };
     let labels = tree_labels(&mut app, &ctx);
     assert!(labels.iter().any(|(s, _)| s == name));
-    assert!(!labels.iter().any(|(s, _)| s == "QUICK ACCESS"));
+    assert!(!labels.iter().any(|(s, _)| s == "Quick access"));
     assert!(tree_files(&app).is_empty());
     assert!(app.browser.parent().is_none());
     app.quick_access = true;
     assert!(
         tree_labels(&mut app, &ctx)
             .iter()
-            .any(|(s, _)| s == "QUICK ACCESS")
+            .any(|(s, _)| s == "Quick access")
     );
     if cfg!(windows) {
         assert!(
@@ -1072,11 +1223,13 @@ fn preview_shows_all_siblings_only_while_viewing() {
     for classic in [false, true] {
         let (ctx, mut app) = make_app(root);
         app.classic = classic;
+        app.set_click_preview(true);
         app.browser.set_query("alpha");
         app.browser.filter();
         tree_labels(&mut app, &ctx);
         assert!(tree_files(&app).is_empty());
-        click(&mut app, &ctx, pos2(325., 184.));
+        let file = pane_label(&mut app, &ctx, "alpha.txt");
+        click(&mut app, &ctx, file);
         tree_labels(&mut app, &ctx);
         assert!(app.editor.is_some());
         assert_eq!(tree_files(&app), ["alpha.txt", "beta.txt"]);

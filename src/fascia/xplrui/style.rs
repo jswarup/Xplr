@@ -3,18 +3,32 @@ use super::*;
 
 // Colors, typography, shared controls and window icon rendering.
 
-pub const BLUE: Color32 = Color32::from_rgb(38, 96, 219);
-pub const INK: Color32 = Color32::from_rgb(26, 39, 62);
-pub const MUTED: Color32 = Color32::from_rgb(90, 105, 129);
-pub const BORDER: Color32 = Color32::from_rgb(223, 229, 238);
-pub const PALE: Color32 = Color32::from_rgb(246, 248, 252);
-pub const HOVER: Color32 = Color32::from_rgb(237, 241, 248);
-pub const ACTIVE: Color32 = Color32::from_rgb(224, 235, 255);
+pub const BLUE: Color32 = Color32::from_rgb(0, 103, 184);
+pub const INK: Color32 = Color32::from_gray(31);
+pub const MUTED: Color32 = Color32::from_rgb(83, 92, 103);
+pub const BORDER: Color32 = Color32::from_gray(225);
+pub const PALE: Color32 = Color32::from_rgb(247, 248, 250);
+pub const HOVER: Color32 = Color32::from_rgb(235, 243, 252);
+pub const ACTIVE: Color32 = Color32::from_rgb(204, 232, 255);
 pub const RED: Color32 = Color32::from_rgb(193, 57, 60);
 pub const WHITE: Color32 = Color32::WHITE;
 
 pub fn configure(ctx: &Context) {
     let mut fonts = FontDefinitions::default();
+    // Use the installed Windows UI font when available, retaining egui's fallbacks.
+    #[cfg(windows)]
+    if let Some(root) = std::env::var_os("SystemRoot")
+        && let Ok(data) = std::fs::read(PathBuf::from(root).join(r"Fonts\segoeui.ttf"))
+    {
+        fonts
+            .font_data
+            .insert("Segoe UI".into(), FontData::from_owned(data).into());
+        fonts
+            .families
+            .entry(FontFamily::Proportional)
+            .or_default()
+            .insert(0, "Segoe UI".into());
+    }
     egui_phosphor::add_to_fonts(&mut fonts, egui_phosphor::Variant::Regular);
     ctx.set_fonts(fonts);
     ctx.set_visuals(Visuals::light());
@@ -26,7 +40,7 @@ pub fn configure(ctx: &Context) {
         s.visuals.selection.stroke = Stroke::new(1.5_f32, BLUE);
         s.visuals.widgets.hovered.bg_fill = HOVER;
         s.visuals.widgets.inactive.weak_bg_fill = PALE;
-        s.visuals.window_corner_radius = CornerRadius::same(12);
+        s.visuals.window_corner_radius = CornerRadius::same(6);
         s.spacing.button_padding = vec2(10., 6.);
         s.spacing.item_spacing = vec2(6., 6.);
         s.text_styles
@@ -97,8 +111,8 @@ pub fn label(ui: &Ui, rect: Rect, value: &str, size: f32, color: Color32) {
 pub fn field(ui: &Ui, rect: Rect, focused: bool) {
     ui.painter().rect(
         rect,
-        8,
-        if focused { WHITE } else { PALE },
+        5,
+        WHITE,
         Stroke::new(1_f32, if focused { BLUE } else { BORDER }),
         StrokeKind::Inside,
     );

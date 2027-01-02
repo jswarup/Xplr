@@ -28,12 +28,14 @@ impl Explorer {
         let w = r.width();
         ui.set_min_width(w);
         ui.set_clip_rect(ui.clip_rect().intersect(r));
-        ui.painter()
-            .rect_filled(r, 0, if self.classic { WHITE } else { PALE });
         line(ui, r.right_top(), r.right_bottom());
-        folder_icon(ui, pos2(36., 33.), 30., true);
-        label(ui, area(62., 0., w - 68., 66.), "Xplr", 24., INK);
-        self.navigation_tree(ui, area(0., 66., w, r.height() - 126.));
+        let mut top = r.top() + 5.;
+        if self.editor.is_some() || self.image.is_some() {
+            folder_icon(ui, pos2(31., top + 23.), 25., true);
+            label(ui, area(54., top, w - 60., 46.), "Xplr", 20., INK);
+            top += 46.;
+        }
+        self.navigation_tree(ui, area(0., top, w, r.bottom() - top - 58.));
         let bottom = area(12., r.bottom() - 50., w - 24., 38.);
         line(
             ui,
@@ -54,6 +56,7 @@ impl Explorer {
         );
         Popup::menu(&res).align(RectAlign::TOP_START).show(|ui| {
             ui.set_min_width(256.);
+            ui.spacing_mut().item_spacing.y = 3.;
             ui.strong("Appearance");
             for (classic, title) in [(false, "Windows 11"), (true, "Windows 10")] {
                 if ui
@@ -79,12 +82,14 @@ impl Explorer {
                 }
             }
             ui.separator();
+            let mut preview = self.click_preview();
             if ui
-                .checkbox(self.browser.show_hidden_mut(), "Show hidden items")
+                .checkbox(&mut preview, "Preview files on single click")
                 .changed()
             {
-                self.browser.filter();
+                self.set_click_preview(preview);
             }
+            self.visibility_options(ui);
             if ui
                 .checkbox(&mut self.quick_access, "Show Quick Access")
                 .changed()
@@ -97,8 +102,9 @@ impl Explorer {
 
     pub fn navigation(&mut self, ui: &mut Ui, r: Rect) {
         let x = r.left() + 14.;
-        let y = r.top() + 16.;
+        let y = r.center().y - 17.;
         let ctx = ui.ctx().clone();
+        ui.painter().rect_filled(r, 0, PALE);
         let b = &self.browser;
         let buttons = [
             (ic::ARROW_LEFT, "Back   Alt+Left", !b.back().is_empty()),
@@ -128,8 +134,8 @@ impl Explorer {
             }
         }
         let search_width = (r.width() * 0.27).clamp(150., 300.);
-        let search = area(r.right() - search_width - 20., y - 2., search_width, 38.);
-        let address = area(x + 154., y - 2., search.left() - x - 166., 38.);
+        let search = area(r.right() - search_width - 14., y, search_width, 34.);
+        let address = area(x + 154., y, search.left() - x - 166., 34.);
         self.path_bar(ui, address);
 
         let search_id = Id::new("search");
@@ -142,10 +148,16 @@ impl Explorer {
             18.,
             MUTED,
         );
-        let hint = if crate::platform::is_pc(self.browser.folder()) {
-            "Search drives"
+        let hint = if self.browser.is_pc() {
+            "Search This PC".into()
         } else {
-            "Search folder"
+            let path = self.browser.folder();
+            format!(
+                "Search {}",
+                path.file_name()
+                    .unwrap_or(path.as_os_str())
+                    .to_string_lossy()
+            )
         };
         let edit = ui.put(
             area(search.left() + 34., y + 4., search.width() - 60., 26.),
@@ -178,10 +190,18 @@ impl Explorer {
 
     fn input_bg(&self, ui: &Ui, r: Rect, focused: bool) {
         if self.classic {
+            ui.painter().rect_filled(r, 0, WHITE);
             ui.painter().rect_stroke(
                 r,
                 0,
-                Stroke::new(1_f32, if focused { BLUE } else { MUTED }),
+                Stroke::new(
+                    1_f32,
+                    if focused {
+                        BLUE
+                    } else {
+                        Color32::from_gray(185)
+                    },
+                ),
                 StrokeKind::Inside,
             );
         } else {
@@ -228,8 +248,18 @@ impl Explorer {
         );
         let mut room = r.width() - 48.;
         let mut crumbs = vec![];
-        for p in self.browser.folder().ancestors() {
-            let name = p.file_name().unwrap_or(p.as_os_str()).to_string_lossy();
+        let pc = std::path::Path::new("");
+        for p in self
+            .browser
+            .folder()
+            .ancestors()
+            .chain(cfg!(windows).then_some(pc))
+        {
+            let name = if crate::platform::is_pc(p) {
+                "This PC".into()
+            } else {
+                p.file_name().unwrap_or(p.as_os_str()).to_string_lossy()
+            };
             let width = ui
                 .painter()
                 .layout_no_wrap(name.to_string(), FontId::proportional(14.), INK)
@@ -245,7 +275,7 @@ impl Explorer {
         let mut x = r.left() + 35.;
         for (path, name, width) in crumbs.into_iter().rev() {
             let last = path == self.browser.folder();
-            let crumb = area(x, r.top() + 5., width, 28.);
+            let crumb = area(x, r.top() + 3., width, 28.);
             if !last {
                 let res = ui
                     .allocate_rect(crumb, Sense::click())
