@@ -8,7 +8,7 @@ mod pedestel;
 
 use eframe::egui;
 use fascia::xplrui as ui;
-use fenst::xplr::{browser, editor, files, history, platform, preview, search, tree};
+use fenst::xplr::{archive, browser, editor, files, history, platform, preview, search, tree};
 
 // Desktop application entry point and native window setup.
 

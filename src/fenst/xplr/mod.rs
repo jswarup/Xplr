@@ -1,6 +1,7 @@
 // mod.rs ---------------------------------------------------------------------------------------------------------
 // File browsing, editing, search and platform support for Xplr.
 
+pub(crate) mod archive;
 pub(crate) mod browser;
 pub(crate) mod editor;
 pub(crate) mod files;

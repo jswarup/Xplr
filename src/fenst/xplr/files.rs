@@ -57,6 +57,20 @@ impl Entry {
         let folder = meta.as_ref().is_some_and(Metadata::is_dir) || (link && path.is_dir());
         let size = meta.as_ref().filter(|m| m.is_file()).map(Metadata::len);
         let modified = meta.as_ref().and_then(|m| m.modified().ok());
+        let hidden = hidden(&name, meta.as_ref());
+        Self::new(path, name, folder, hidden, link, size, modified)
+    }
+
+    // Format both filesystem and archive metadata without probing virtual paths.
+    pub(super) fn new(
+        path: PathBuf,
+        name: String,
+        folder: bool,
+        hidden: bool,
+        link: bool,
+        size: Option<u64>,
+        modified: Option<SystemTime>,
+    ) -> Self {
         let date = modified.map_or_else(
             || "—".into(),
             |time| {
@@ -81,7 +95,7 @@ impl Entry {
         Self {
             path,
             key: name.to_lowercase(),
-            hidden: hidden(&name, meta.as_ref()),
+            hidden,
             name,
             folder,
             link,
@@ -120,6 +134,14 @@ pub fn list(path: &Path) -> io::Result<Vec<Entry>> {
 }
 
 pub fn folders(path: &Path) -> io::Result<Vec<(PathBuf, bool)>> {
+    if let Some(root) = crate::archive::Root(path) {
+        let mut dirs: Vec<_> = crate::archive::List(root, path)?
+            .into_iter()
+            .filter(|e| e.folder)
+            .collect();
+        dirs.sort_by(|a, b| a.key.cmp(&b.key));
+        return Ok(dirs.into_iter().map(|e| (e.path, e.hidden)).collect());
+    }
     if crate::platform::is_pc(path) {
         return Ok(crate::platform::drives()
             .into_iter()

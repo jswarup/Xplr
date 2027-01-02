@@ -31,7 +31,7 @@ impl Explorer {
         ui.set_clip_rect(ui.clip_rect().intersect(r));
         line(ui, r.right_top(), r.right_bottom());
         let mut top = r.top() + 5.;
-        if self.editor.is_some() || self.image.is_some() {
+        if self.editor.is_some() || self.preview_path().is_some() {
             folder_icon(ui, pos2(31., top + 23.), 25., true);
             label(ui, area(54., top, w - 60., 46.), "Xplr", 20., INK);
             top += 46.;

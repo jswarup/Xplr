@@ -19,6 +19,126 @@ use tempfile::tempdir;
 
 // Desktop regression tests covering browsing, editing, search, preview and UI flows.
 
+// Include an implicit folder, an empty folder and two different compression methods.
+fn sample_zip(path: &Path) {
+    use std::io::{Cursor, Write};
+    use zip::{CompressionMethod, ZipWriter, write::SimpleFileOptions};
+    let mut zip = ZipWriter::new(fs::File::create(path).unwrap());
+    let stored = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+    zip.add_directory("empty/", stored).unwrap();
+    zip.start_file(
+        "docs/hello.cpp",
+        stored.compression_method(CompressionMethod::Deflated),
+    )
+    .unwrap();
+    zip.write_all(b"int main() { return 42; }").unwrap();
+    zip.start_file("docs/icon.png", stored).unwrap();
+    let mut out = Cursor::new(Vec::new());
+    image::RgbImage::new(12, 9)
+        .write_to(&mut out, image::ImageFormat::Png)
+        .unwrap();
+    zip.write_all(out.get_ref()).unwrap();
+    zip.finish().unwrap();
+}
+
+// A double click enters the archive and previews never hand virtual paths to the editor.
+#[test]
+fn zip_navigation_preview_and_history() {
+    use crate::history::Kind;
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let file = root.join("sample.ZIP");
+    sample_zip(&file);
+    let before = fs::read(&file).unwrap();
+    let (ctx, mut app) = make_app(root);
+    let row = pane_label(&mut app, &ctx, "sample.ZIP");
+    click(&mut app, &ctx, row);
+    assert!(app.archive().is_none() && app.browser.is_selected(0));
+    click(&mut app, &ctx, row);
+    ready(&mut app);
+    assert_eq!(app.archive(), Some(file.as_path()), "{:?}", app.error);
+    assert_eq!(app.browser.visible_len(), 2);
+    assert_eq!(app.browser.entry(0).name, "docs");
+    let recent = app.recents().At(Kind::File, 0).clone();
+    assert_eq!(recent.kind, Kind::Archive);
+    app.browser.select(0, false, false);
+    tap(&mut app, &ctx, Key::Enter);
+    ready(&mut app);
+    assert_eq!(app.browser.folder(), file.join("docs"));
+    assert_eq!(app.browser.entry(0).size, Some(25));
+    app.browser.set_query("cpp");
+    app.browser.filter();
+    assert_eq!(app.browser.visible_len(), 1);
+    app.browser.select(0, false, false);
+    for key in [Key::F2, Key::Delete, Key::F4] {
+        tap(&mut app, &ctx, key);
+    }
+    app.find_in_files();
+    app.copy(&ctx, true);
+    app.change(&ctx, Change::NewFolder("invalid".into()));
+    assert!(app.dialog.is_none() && app.editor.is_none() && app.clipboard.is_none() && !app.busy());
+    tap(&mut app, &ctx, Key::Space);
+    pane_label(&mut app, &ctx, "return 42");
+    assert!(app.editor.is_none());
+    tap(&mut app, &ctx, Key::Escape);
+    assert_eq!(app.browser.query(), "cpp");
+    app.browser.clear_query();
+    app.browser.filter();
+    app.open(&ctx, 1);
+    pane_label(&mut app, &ctx, "12 × 9 px");
+    tap(&mut app, &ctx, Key::Escape);
+    app.history(&ctx, true);
+    ready(&mut app);
+    assert_eq!(app.browser.folder(), file);
+    app.history(&ctx, false);
+    ready(&mut app);
+    assert_eq!(app.browser.folder(), file.join("docs"));
+    app.up(&ctx);
+    ready(&mut app);
+    app.up(&ctx);
+    ready(&mut app);
+    assert_eq!(app.browser.folder(), root);
+    assert!(app.writable_folder());
+    app.open_recent(&ctx, recent);
+    ready(&mut app);
+    assert_eq!(app.browser.folder(), file);
+    app.open(&ctx, 1);
+    ready(&mut app);
+    assert_eq!(app.browser.folder(), file.join("empty"));
+    assert_eq!(app.browser.visible_len(), 0);
+    assert_eq!(fs::read(&file).unwrap(), before);
+    assert_eq!(fs::read_dir(root).unwrap().count(), 1);
+}
+
+// Failed loads leave navigation intact and a .zip directory stays writable.
+#[test]
+fn zip_errors_and_real_directory() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let folder = root.join("folder.zip");
+    fs::create_dir(&folder).unwrap();
+    let file = folder.join("broken.zip");
+    fs::write(&file, b"broken").unwrap();
+    let (ctx, mut app) = make_app(&folder);
+    assert!(app.writable_folder());
+    app.open(&ctx, 0);
+    ready(&mut app);
+    assert!(app.error.is_some());
+    assert_eq!(app.browser.folder(), folder);
+    assert!(app.browser.back().is_empty());
+    sample_zip(&file);
+    app.submit_address(&ctx, file.join("docs").to_str().unwrap());
+    ready(&mut app);
+    assert_eq!(app.archive(), Some(file.as_path()));
+    let text = file.join("docs").join("hello.cpp");
+    assert!(crate::archive::Read(&file, &text, 8).is_err());
+    assert!(crate::archive::Read(&file, &folder, 1024).is_err());
+    fs::write(&file, b"replaced").unwrap();
+    app.refresh(&ctx);
+    ready(&mut app);
+    assert!(app.error.is_some() && !app.writable_folder());
+}
+
 #[test]
 fn create_rename_move_and_collision() {
     let dir = tempdir().unwrap();
@@ -1324,7 +1444,7 @@ fn typed_folder_case_does_not_duplicate_tree_branches() {
     ready(&mut app);
     assert!(app.error.is_none());
     app.browser.select(0, false, false);
-    app.view_selected();
+    app.view_selected(&ctx);
     tree_labels(&mut app, &ctx);
     for parent in [root, typed.parent().unwrap()] {
         let children = app.tree.rows().iter().filter(|row| {
@@ -1435,7 +1555,10 @@ fn gui_image_selection_waits_for_space_to_preview() {
     assert!(app.viewing().is_none());
     tap(&mut app, &ctx, Key::Space);
     frame(&mut app, &ctx, vec![]);
-    assert_eq!(app.image, Some(dir.path().join("preview.png")));
+    assert_eq!(
+        app.preview_path(),
+        Some(dir.path().join("preview.png").as_path())
+    );
     let start = Instant::now();
     loop {
         let input = RawInput {
@@ -1456,7 +1579,7 @@ fn gui_image_selection_waits_for_space_to_preview() {
     }
     frame(&mut app, &ctx, vec![key(Key::Escape, Modifiers::NONE)]);
     tree_labels(&mut app, &ctx);
-    assert!(app.image.is_none() && tree_files(&app).is_empty());
+    assert!(app.preview_path().is_none() && tree_files(&app).is_empty());
     assert_eq!(
         app.recents().At(crate::history::Kind::File, 0).kind,
         crate::history::Kind::Image
@@ -1605,14 +1728,14 @@ fn tree_follows_a_selection_beyond_the_first_page() {
     }
     let (ctx, mut app) = make_app(dir.path());
     app.browser.select(49, false, false);
-    app.view_selected();
+    app.view_selected(&ctx);
     let labels = tree_labels(&mut app, &ctx);
     assert!(labels.iter().any(|(s, _)| s == "pic49.png"));
     assert!(!labels.iter().any(|(s, _)| s == "pic00.png"));
     let file = tree_pos(&mut app, &ctx, "pic48.png");
     click(&mut app, &ctx, file);
     assert_eq!(
-        app.image.as_deref(),
+        app.preview_path(),
         Some(dir.path().join("pic48.png").as_path())
     );
 }
@@ -1649,7 +1772,7 @@ fn editor_tree_switches_files_and_protects_edits() {
     assert_eq!(fs::read_to_string(root.join("a.txt")).unwrap(), "original");
     let c = tree_pos(&mut app, &ctx, "c.png");
     click(&mut app, &ctx, c);
-    assert_eq!(app.image.as_deref(), Some(root.join("c.png").as_path()));
+    assert_eq!(app.preview_path(), Some(root.join("c.png").as_path()));
     assert!(
         app.editor
             .as_ref()
@@ -1659,7 +1782,7 @@ fn editor_tree_switches_files_and_protects_edits() {
     assert_eq!(app.browser.selection(), vec![root.join("c.png")]);
     let a = tree_pos(&mut app, &ctx, "a.txt");
     click(&mut app, &ctx, a);
-    assert!(app.image.is_none() && app.editor.is_some());
+    assert!(app.preview_path().is_none() && app.editor.is_some());
 }
 
 #[test]

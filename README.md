@@ -34,7 +34,7 @@ Try opening **Documents** under **Quick access** on the left. Click a text file 
 | --- | --- |
 | Arrow keys, Shift+Arrow | Move the selection or extend it without opening a preview |
 | Space | Preview the selected text file or image |
-| Enter | Enter the selected folder or open the file in its default application |
+| Enter | Browse a folder or ZIP, preview a file inside a ZIP, or open another file in its default application |
 | Alt+Left, Alt+Right, Alt+Up | Go back, forward or up |
 | Ctrl+L or Alt+D | Edit the path |
 | Ctrl+F | Filter names in the current folder |
@@ -48,6 +48,14 @@ Try opening **Documents** under **Quick access** on the left. Click a text file 
 | Delete | Confirm a move to the system trash |
 
 Transfers refuse to overwrite existing destinations. Moving works within a filesystem. For other volumes, copy the files and verify them before removing the originals. Recursive copies skip no content silently. Encountering a link, reparse point or unsupported file type stops that copy. Earlier completed items in a batch remain at the destination. File transfers use an in-app clipboard. Other applications receive plain-text paths.
+
+## Browse a ZIP file
+
+Suppose you downloaded `project.zip` and want to check `docs/notes.txt` before unpacking it. Double-click `project.zip`, then double-click **docs**. The toolbar shows **ZIP · Read-only**. Select `notes.txt` and press **Space** to read it. Press **Escape** to return to **docs**, then press **Alt+Up** twice to return to the folder containing the ZIP.
+
+Use the usual folder tree, name filter and sort controls inside a ZIP. **Size** shows how large a file would be after unpacking. Choose the ZIP in **Recent files** to browse it again. To use another program to extract or change the archive, right-click the ZIP in its containing folder and choose **Open in default app**.
+
+Xplr reads previews in memory and leaves the ZIP unchanged. It previews UTF-8 text up to 4 MiB and supported images up to 64 MiB, subject to image decoding limits. Previews work for unencrypted files stored directly or compressed with Deflate. Links and ZIP files inside another ZIP cannot be opened.
 
 ## Recent files, folders and inputs
 

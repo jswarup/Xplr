@@ -115,6 +115,7 @@ fn history_label(ui: &Ui, body: Rect, item: &Item) {
         Kind::File => ic::FILE_TEXT,
         Kind::Image => ic::IMAGE,
         Kind::External => ic::ARROW_UP_RIGHT,
+        Kind::Archive => ic::PACKAGE,
         _ => {
             label(ui, body.shrink2(vec2(6., 0.)), &item.value, 14., INK);
             return;

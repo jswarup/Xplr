@@ -27,6 +27,7 @@ pub enum Dialog {
 /// Completed background folder read waiting to be applied on the UI thread.
 struct Load {
     folder: PathBuf,
+    archive: Option<PathBuf>,
     travel: Travel,
     entries: io::Result<Vec<Entry>>,
     selection: Option<io::Result<Vec<PathBuf>>>,
@@ -45,11 +46,12 @@ pub struct Explorer {
     _extensions: bool,
     _click_preview: bool,
     _recents: History,
+    _archive: Option<PathBuf>,
     _reopen: Option<Item>,
     pub columns: usize,
     pub tree: crate::tree::FolderTree,
     pub quick_access: bool,
-    pub image: Option<PathBuf>,
+    _preview_path: Option<PathBuf>,
     pub preview: crate::preview::Preview,
     pub clipboard: Option<Clipboard>,
     pub address: Option<String>,
@@ -80,11 +82,12 @@ impl Explorer {
             _extensions: crate::platform::browse_flag("extensions"),
             _click_preview: crate::platform::browse_flag("click-preview"),
             _recents: History::default(),
+            _archive: None,
             _reopen: None,
             columns: 1,
             tree: Default::default(),
             quick_access: crate::platform::quick_access(),
-            image: None,
+            _preview_path: None,
             preview: Default::default(),
             clipboard: None,
             address: None,
@@ -134,7 +137,9 @@ impl Explorer {
         if self.busy() || self.viewing() == Some(path) {
             return;
         }
-        if item.kind == Kind::External {
+        if item.kind == Kind::Archive {
+            self.visit(ctx, path.to_owned());
+        } else if item.kind == Kind::External {
             self.open_external(path);
         } else if let Some(parent) = path.parent() {
             self.visit(ctx, parent.to_owned());
@@ -145,7 +150,7 @@ impl Explorer {
     }
 
     // Record an external open only when the system accepted the launch.
-    fn open_external(&mut self, path: &Path) {
+    pub fn open_external(&mut self, path: &Path) {
         if !path.is_file() {
             self.error = Some(format!("File unavailable. {}", path.display()));
         } else if let Err(e) = open::that_detached(path) {
@@ -157,6 +162,14 @@ impl Explorer {
 
     pub fn busy(&self) -> bool {
         self.pending.is_some()
+    }
+
+    pub fn archive(&self) -> Option<&Path> {
+        self._archive.as_deref()
+    }
+
+    pub fn writable_folder(&self) -> bool {
+        !self.browser.is_pc() && self.archive().is_none()
     }
 
     pub fn view(&self) -> View {
@@ -230,10 +243,17 @@ impl Explorer {
         self.pending = Some(rx);
         let ctx = ctx.clone();
         thread::spawn(move || {
-            let selection = change.map(|change| change.apply(&folder));
-            let entries = files::list(&folder);
+            let archive = crate::archive::Root(&folder).map(PathBuf::from);
+            let selection = change
+                .filter(|_| archive.is_none())
+                .map(|change| change.apply(&folder));
+            let entries = match &archive {
+                Some(root) => crate::archive::List(root, &folder),
+                None => files::list(&folder),
+            };
             let _ = tx.send(Load {
                 folder,
+                archive,
                 travel,
                 entries,
                 selection,
@@ -260,7 +280,8 @@ impl Explorer {
                             self.error = Some(message.into());
                             return;
                         }
-                        if self.image.is_none() {
+                        self._archive = load.archive;
+                        if self._preview_path.is_none() {
                             self.preview.invalidate();
                         }
                         self.tree
@@ -269,7 +290,12 @@ impl Explorer {
                             self.browser.restore(paths.iter());
                         }
                         if load.travel != Travel::Refresh {
-                            self._recents.Visit(Kind::Folder, self.browser.folder());
+                            if let Some(root) = &self._archive {
+                                self._recents.Visit(Kind::Archive, root);
+                            }
+                            if self.archive() != Some(self.browser.folder()) {
+                                self._recents.Visit(Kind::Folder, self.browser.folder());
+                            }
                         }
                         if let Some(item) = reopen {
                             let path = Path::new(&item.value);
@@ -302,8 +328,7 @@ impl Explorer {
             return;
         }
         self.editor = None;
-        self.image = None;
-        self.preview.invalidate();
+        self.close_preview();
         if path == self.browser.folder() {
             self.browser.reveal_cursor();
             self.refresh(ctx);
@@ -365,14 +390,29 @@ impl Explorer {
         }
     }
 
+    pub fn preview_path(&self) -> Option<&Path> {
+        self._preview_path.as_deref()
+    }
+
+    // Drop the requested path and its decoded contents together.
+    pub fn close_preview(&mut self) {
+        self._preview_path = None;
+        self.preview.invalidate();
+    }
+
     pub fn viewing(&self) -> Option<&Path> {
-        self.image
-            .as_deref()
+        self.preview_path()
             .or_else(|| self.editor.as_ref()?.document_path())
     }
 
-    pub fn view_file(&mut self, index: usize) {
-        self.view_entry(index, false);
+    // Space and the preview sidebar can also browse a ZIP from disk.
+    pub fn view_file(&mut self, ctx: &Context, index: usize) {
+        let path = &self.browser.entries()[index].path;
+        if self.archive().is_none() && crate::archive::Supported(path) {
+            self.visit(ctx, path.clone());
+        } else {
+            self.view_entry(index, false);
+        }
     }
 
     // Remember when a text file was explicitly opened with the editor, even for an image suffix.
@@ -384,12 +424,12 @@ impl Explorer {
         if self.editor.as_mut().is_some_and(|e| !e.can_leave()) {
             return;
         }
-        if !force_text && crate::preview::supported(file) {
+        if self.archive().is_some() || !force_text && crate::preview::supported(file) {
             // Keep the search session available when browsing through images.
             if let Some(editor) = &mut self.editor {
                 editor.clear_document();
             }
-            self.image = Some(file.path.clone());
+            self._preview_path = Some(file.path.clone());
         } else {
             let result = match &mut self.editor {
                 Some(editor) => editor.open_document(&file.path, 0),
@@ -399,7 +439,7 @@ impl Explorer {
             };
             if let Err(e) = result {
                 let message = format!("Cannot preview {}. {e}", file.name);
-                if self.image.is_some() {
+                if self._preview_path.is_some() {
                     self.preview.report_error(message);
                 } else if let Some(editor) = &mut self.editor {
                     editor.report_error(message);
@@ -409,32 +449,39 @@ impl Explorer {
                 return;
             }
             self._recents.Visit(Kind::File, &file.path);
-            self.image = None;
-            self.preview.invalidate();
+            self.close_preview();
         }
         self.error = None;
         self.browser.select_entry(index);
     }
 
-    pub fn view_selected(&mut self) {
+    pub fn view_selected(&mut self, ctx: &Context) {
         if self.browser.selected_count() == 1
             && let Some(pos) = self.browser.first_selected()
         {
-            self.view_file(self.browser.visible_entry_index(pos));
+            self.view_file(ctx, self.browser.visible_entry_index(pos));
         }
+    }
+
+    // Treat ZIP files like folders for both click modes.
+    pub fn browsable(&self, pos: usize) -> bool {
+        let entry = self.browser.entry(pos);
+        entry.folder || self.archive().is_none() && crate::archive::Supported(&entry.path)
     }
 
     pub fn open(&mut self, ctx: &Context, pos: usize) {
         let entry = self.browser.entry(pos);
-        if entry.folder {
+        if self.browsable(pos) {
             self.visit(ctx, entry.path.clone());
+        } else if self.archive().is_some() {
+            self.view_file(ctx, self.browser.visible_entry_index(pos));
         } else {
             self.open_external(&entry.path.clone());
         }
     }
 
     pub fn change(&mut self, ctx: &Context, change: Change) {
-        if self.browser.is_pc() {
+        if !self.writable_folder() {
             return;
         }
         self.load(
@@ -446,7 +493,7 @@ impl Explorer {
     }
 
     pub fn copy(&mut self, ctx: &Context, cut: bool) {
-        if self.browser.is_pc() {
+        if !self.writable_folder() {
             return;
         }
         if !self.browser.has_selection() {
@@ -458,7 +505,7 @@ impl Explorer {
     }
 
     pub fn paste(&mut self, ctx: &Context) {
-        if self.browser.is_pc() {
+        if !self.writable_folder() {
             return;
         }
         if let Some(clipboard) = self.clipboard.clone() {
@@ -470,7 +517,7 @@ impl Explorer {
     }
 
     pub fn prompt(&mut self, dialog: Dialog) {
-        if self.browser.is_pc() {
+        if !self.writable_folder() {
             return;
         }
         self.input = match &dialog {
@@ -518,6 +565,9 @@ impl Explorer {
     }
 
     pub fn terminal(&mut self, path: &Path) {
+        if self.archive().is_some() {
+            return;
+        }
         if let Err(e) = crate::platform::terminal(path) {
             self.error = Some(e.to_string());
         }
@@ -538,6 +588,9 @@ impl Explorer {
     }
 
     pub fn edit(&mut self) {
+        if self.archive().is_some() {
+            return;
+        }
         if let [path] = self.browser.selection().as_slice() {
             match crate::editor::Editor::open(path) {
                 Ok(editor) => {
@@ -550,7 +603,7 @@ impl Explorer {
     }
 
     pub fn find_in_files(&mut self) {
-        if self.browser.is_pc() && self.browser.selected_count() != 1 {
+        if self.archive().is_some() || self.browser.is_pc() && self.browser.selected_count() != 1 {
             return;
         }
         let path = if self.browser.selected_count() == 1 {
@@ -644,7 +697,7 @@ impl Explorer {
                         Key::ArrowDown => self.browser.step(step, m.shift),
                         Key::ArrowLeft if self.columns > 1 => self.browser.step(-1, m.shift),
                         Key::ArrowRight if self.columns > 1 => self.browser.step(1, m.shift),
-                        Key::Space if m.is_none() => self.view_selected(),
+                        Key::Space if m.is_none() => self.view_selected(ctx),
                         Key::Enter if self.browser.selected_count() == 1 => {
                             self.open(ctx, self.browser.first_selected().unwrap())
                         }

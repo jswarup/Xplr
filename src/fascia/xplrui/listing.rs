@@ -130,8 +130,8 @@ impl Explorer {
             let same_item = self.browser.selected_count() == 1 && self.browser.is_selected(pos);
             self.browser.select(pos, m.command, m.shift);
             if !m.command && !m.shift {
-                if self.click_preview() && !self.browser.entry(pos).folder {
-                    self.view_selected();
+                if self.click_preview() && !self.browsable(pos) {
+                    self.view_selected(ui.ctx());
                 } else if same_item && (res.double_clicked() || res.triple_clicked()) {
                     self.open(ui.ctx(), pos);
                 }
@@ -188,7 +188,7 @@ impl Explorer {
             ui.menu_button("View", |ui| self.view_menu(ui));
             ui.menu_button("Sort by", |ui| self.sort_menu(ui));
             ui.separator();
-            if self.browser.is_pc() {
+            if !self.writable_folder() {
                 if ui.button("Refresh").clicked() {
                     self.refresh(&ctx);
                     ui.close();

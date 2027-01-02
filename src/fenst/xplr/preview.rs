@@ -1,8 +1,9 @@
 // preview.rs -----------------------------------------------------------------------------------------------------
-use crate::files::Entry;
+use crate::{archive, editor::ReadOnlyText, files::Entry};
 use eframe::egui::{self, ColorImage, TextureHandle, Ui};
 use image::{DynamicImage, ImageDecoder, ImageReader, Limits};
 use std::{
+    io::{BufRead, Cursor, Seek},
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -14,12 +15,14 @@ use std::{
 // Image preview loading, rotation, scaling and PNG export state.
 
 pub fn supported(entry: &Entry) -> bool {
-    !entry.folder
-        && !entry.link
-        && matches!(
-            entry.key.rsplit_once('.').map(|(_, s)| s),
-            Some("jpg" | "jpeg" | "png" | "gif" | "webp" | "bmp" | "tif" | "tiff" | "ico")
-        )
+    !entry.folder && !entry.link && image_extension(&entry.key)
+}
+
+fn image_extension(key: &str) -> bool {
+    matches!(
+        key.rsplit_once('.').map(|(_, s)| s),
+        Some("jpg" | "jpeg" | "png" | "gif" | "webp" | "bmp" | "tif" | "tiff" | "ico")
+    )
 }
 
 /// Decoded preview image, dimensions and shared full-resolution source for PNG export.
@@ -34,7 +37,11 @@ fn read_image(path: &Path) -> Result<DynamicImage, String> {
     if !meta.is_file() || crate::files::is_link(&meta) || meta.len() > 64 * 1024 * 1024 {
         return Err("Preview requires a regular image up to 64 MiB.".into());
     }
-    let mut reader = ImageReader::open(path).map_err(|e| e.to_string())?;
+    read_pixels(ImageReader::open(path).map_err(|e| e.to_string())?)
+}
+
+// Use the same decoder limits for disk images and in-memory ZIP members.
+fn read_pixels(mut reader: ImageReader<impl BufRead + Seek>) -> Result<DynamicImage, String> {
     let mut limits = Limits::default();
     limits.max_image_width = Some(16384);
     limits.max_image_height = Some(16384);
@@ -53,7 +60,10 @@ fn read_image(path: &Path) -> Result<DynamicImage, String> {
 }
 
 pub fn decode(path: &Path) -> Result<Decoded, String> {
-    let image = read_image(path)?;
+    Ok(thumbnail(read_image(path)?))
+}
+
+fn thumbnail(image: DynamicImage) -> Decoded {
     let dimensions = (image.width(), image.height());
     let rgba = if image.width().max(image.height()) > 1600 {
         image.thumbnail(1600, 1600).into_rgba8()
@@ -62,11 +72,41 @@ pub fn decode(path: &Path) -> Result<Decoded, String> {
     };
     let pixels =
         ColorImage::from_rgba_unmultiplied([rgba.width() as usize, rgba.height() as usize], &rgba);
-    Ok(Decoded {
+    Decoded {
         pixels,
         dimensions,
         source: Arc::new(image),
-    })
+    }
+}
+
+/// Payload returned by one background preview request.
+enum Content {
+    Image(Decoded),
+    Text(String),
+}
+
+// Read a single member on demand. Never launch files or follow links from an archive.
+fn read_member(root: &Path, path: &Path) -> Result<Content, String> {
+    let image = image_extension(
+        &path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_lowercase(),
+    );
+    let limit = if image { 64 } else { 4 } * 1024 * 1024;
+    let bytes = archive::Read(root, path, limit).map_err(|e| e.to_string())?;
+    if image {
+        let reader = ImageReader::new(Cursor::new(bytes))
+            .with_guessed_format()
+            .map_err(|e| e.to_string())?;
+        return Ok(Content::Image(thumbnail(read_pixels(reader)?)));
+    }
+    let text = String::from_utf8(bytes)
+        .ok()
+        .filter(|s| !s.contains('\0'))
+        .ok_or("Choose a UTF-8 text file or a supported image.")?;
+    Ok(Content::Text(text))
 }
 
 pub fn save_copy(path: &Path, source: &DynamicImage, turns: u8) -> Result<PathBuf, String> {
@@ -94,7 +134,8 @@ pub fn save_copy(path: &Path, source: &DynamicImage, turns: u8) -> Result<PathBu
 #[derive(Default)]
 pub struct Preview {
     _path: PathBuf,
-    _loading: Option<Receiver<Result<Decoded, String>>>,
+    _loading: Option<Receiver<Result<Content, String>>>,
+    _text: Option<ReadOnlyText>,
     // Keep the displayed texture and its full-resolution export source together.
     _loaded: Option<(TextureHandle, Arc<DynamicImage>)>,
     _caption: String,
@@ -107,7 +148,7 @@ pub struct Preview {
 
 impl Preview {
     pub fn loaded(&self, path: &Path) -> bool {
-        self._path == path && self._loaded.is_some()
+        self._path == path && (self._loaded.is_some() || self._text.is_some())
     }
 
     pub fn expanded(&self) -> bool {
@@ -124,6 +165,7 @@ impl Preview {
 
     pub fn invalidate(&mut self) {
         self._path.clear();
+        self._text = None;
         self._loaded = None;
         self._loading = None;
         self._message.clear();
@@ -134,7 +176,7 @@ impl Preview {
         self._message = message;
     }
 
-    pub fn show(&mut self, ui: &mut Ui, path: &Path) {
+    pub fn show(&mut self, ui: &mut Ui, path: &Path, archive: Option<&Path>) {
         // Finish the previous decode before starting another sibling preview.
         if let Some(rx) = &self._loading {
             match rx.try_recv() {
@@ -142,7 +184,12 @@ impl Preview {
                     ui.spinner();
                     return;
                 }
-                Ok(Ok(decoded)) => {
+                Ok(Ok(Content::Text(text))) => {
+                    if path == self._path {
+                        self._text = Some(ReadOnlyText::new(path, text));
+                    }
+                }
+                Ok(Ok(Content::Image(decoded))) => {
                     if path == self._path {
                         self._caption =
                             format!("{} × {} px", decoded.dimensions.0, decoded.dimensions.1);
@@ -159,6 +206,7 @@ impl Preview {
         }
         if path != self._path {
             self._path = path.into();
+            self._text = None;
             self._turns = 0;
             self._message.clear();
             self._loaded = None;
@@ -166,12 +214,21 @@ impl Preview {
             let (tx, rx) = mpsc::channel();
             self._loading = Some(rx);
             let path = path.to_owned();
+            let root = archive.map(PathBuf::from);
             let ctx = ui.ctx().clone();
             thread::spawn(move || {
-                let _ = tx.send(decode(&path));
+                let result = match root {
+                    Some(root) => read_member(&root, &path),
+                    None => decode(&path).map(Content::Image),
+                };
+                let _ = tx.send(result);
                 ctx.request_repaint();
             });
             ui.spinner();
+            return;
+        }
+        if let Some(text) = &mut self._text {
+            text.show(ui, path);
             return;
         }
         let Some((tex, source)) = &self._loaded else {
@@ -221,7 +278,7 @@ impl Preview {
             {
                 self._turns = (self._turns + 1) % 4;
             }
-            if ui.button("Save PNG copy").clicked() {
+            if archive.is_none() && ui.button("Save PNG copy").clicked() {
                 let (tx, rx) = mpsc::channel();
                 self._saving = Some(rx);
                 self._message = "Saving…".into();

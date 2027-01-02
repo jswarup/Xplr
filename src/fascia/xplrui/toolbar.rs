@@ -101,6 +101,7 @@ impl Explorer {
         let ctx = ui.ctx().clone();
         let n = self.browser.selected_count();
         let pc = self.browser.is_pc();
+        let archive = self.archive().is_some();
         let text_file = n == 1
             && !self
                 .browser
@@ -111,7 +112,17 @@ impl Explorer {
         if self.classic {
             ui.painter().rect_filled(r, 0, Color32::from_gray(246));
         }
-        if pc {
+        if archive {
+            centered(ui, pos2(x + 15., y), ic::PACKAGE, 23., BLUE);
+            label(
+                ui,
+                area(x + 36., r.top(), 150., r.height()),
+                "ZIP · Read-only",
+                17.,
+                INK,
+            );
+            x += 190.;
+        } else if pc {
             label(
                 ui,
                 area(x + 4., r.top(), 190., r.height()),
@@ -136,7 +147,7 @@ impl Explorer {
         ];
         let compact = r.width() < if self.classic { 960. } else { 780. };
         for (i, (icon, title, key, enabled)) in actions.into_iter().enumerate() {
-            if pc && (n != 1 || !matches!(i, 7 | 8 | 10)) {
+            if archive && i != 7 || pc && (n != 1 || !matches!(i, 7 | 8 | 10)) {
                 continue;
             }
             let hint = format!("{title}    {key}");
@@ -275,8 +286,24 @@ impl Explorer {
                 false
             }
         };
+        if self.archive().is_some() {
+            if single && command(ui, ic::FOLDER_OPEN, if folder { "Open" } else { "Preview" }) {
+                self.open(&ctx, index);
+            }
+            if command(ui, ic::LINK_SIMPLE, "Copy as path") {
+                self.copy_path(&ctx);
+            }
+            return;
+        }
         if single && command(ui, ic::FOLDER_OPEN, "Open") {
             self.open(&ctx, index);
+        }
+        if single
+            && !folder
+            && self.browsable(index)
+            && command(ui, ic::ARROW_UP_RIGHT, "Open in default app")
+        {
+            self.open_external(&self.browser.entry(index).path.clone());
         }
         if single && !folder && command(ui, ic::NOTE, "View / edit text") {
             self.edit();

@@ -21,6 +21,39 @@ use syntax::{Language, Syntax};
 
 // Built-in text editor pane with find, replace and folder-wide replacement workflows.
 
+/// Archive text owns only its contents and syntax layout, with no writable document or save path.
+pub(super) struct ReadOnlyText {
+    _text: String,
+    _syntax: Syntax,
+}
+
+impl ReadOnlyText {
+    pub(super) fn new(path: &Path, text: String) -> Self {
+        Self {
+            _text: text,
+            _syntax: Syntax::New(path),
+        }
+    }
+
+    // A borrowed str allows selection and copying without accepting edits.
+    pub(super) fn show(&mut self, ui: &mut Ui, path: &Path) {
+        ScrollArea::both().id_salt(path).show(ui, |ui| {
+            let mut layout = |ui: &Ui, buffer: &dyn TextBuffer, width: f32| {
+                let job = self._syntax.Layout(buffer.as_str(), width);
+                ui.fonts_mut(|fonts| fonts.layout_job(job))
+            };
+            ui.add(
+                TextEdit::multiline(&mut self._text.as_str())
+                    .id_salt(path)
+                    .code_editor()
+                    .frame(false)
+                    .layouter(&mut layout)
+                    .desired_width(f32::INFINITY),
+            );
+        });
+    }
+}
+
 /// Open text buffer, its original disk contents and current match positions.
 struct Document {
     _path: PathBuf,

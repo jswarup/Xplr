@@ -47,7 +47,7 @@ fn count(n: usize) -> String {
 impl Explorer {
     pub fn draw(&mut self, ctx: &Context) {
         self.poll();
-        if self.editor.is_none() && self.image.is_none() {
+        if self.editor.is_none() && self.preview_path().is_none() {
             if !Popup::is_any_open(ctx) {
                 self.shortcuts(ctx);
             }
@@ -80,8 +80,8 @@ impl Explorer {
                 let rect = ui.max_rect();
                 self.sidebar(ui, rect);
             });
-        if let Some(path) = self.image.clone() {
-            self.image_pane(ctx, &path);
+        if let Some(path) = self.preview_path().map(PathBuf::from) {
+            self.preview_pane(ctx, &path);
             return;
         }
         if let Some((editor, history)) = self.editor_with_history() {
@@ -156,6 +156,8 @@ impl Explorer {
                 label(ui, area(side + 16., bottom, 210., 34.), &status, 13., INK);
                 let note = if self.busy() {
                     self.status.into()
+                } else if self.archive().is_some() {
+                    "Space to preview".into()
                 } else if let Some(c) = &self.clipboard {
                     format!(
                         "{} ready to {}",
@@ -188,17 +190,21 @@ impl Explorer {
         self.show_dialog(ctx);
     }
 
-    fn image_pane(&mut self, ctx: &Context, path: &std::path::Path) {
+    fn preview_pane(&mut self, ctx: &Context, path: &std::path::Path) {
         let mut back = !self.preview.expanded()
             && !Popup::is_any_open(ctx)
             && ctx.input(|i| i.key_pressed(Key::Escape));
         let loaded = self.preview.loaded(path);
+        let archive = self.archive().map(PathBuf::from);
         CentralPanel::default()
             .frame(Frame::new().fill(WHITE).inner_margin(18))
             .show(ctx, |ui| {
                 ui.spacing_mut().interact_size.y = 28.;
                 ui.horizontal(|ui| {
                     back |= ui.button(format!("{}  Back", ic::ARROW_LEFT)).clicked();
+                    if archive.is_some() {
+                        ui.weak("ZIP · Read-only");
+                    }
                     ui.add(
                         Label::new(
                             RichText::new(path.file_name().unwrap_or_default().to_string_lossy())
@@ -209,17 +215,19 @@ impl Explorer {
                     .on_hover_text(path.display().to_string());
                 });
                 ui.separator();
-                self.preview.show(ui, path);
+                self.preview.show(ui, path, archive.as_deref());
             });
-        if !loaded && self.preview.loaded(path) {
+        if archive.is_none() && !loaded && self.preview.loaded(path) {
             self.recents().Visit(Kind::Image, path);
         }
         if self.preview.saving() && ctx.input(|i| i.viewport().close_requested()) {
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
         }
         if back && !self.preview.saving() {
-            self.image = None;
-            self.preview.invalidate();
+            self.close_preview();
+            if archive.is_some() {
+                return;
+            }
             if !self
                 .editor
                 .as_ref()

@@ -209,7 +209,7 @@ impl Explorer {
             self.visit(ui.ctx(), path);
         }
         if let Some(index) = select {
-            self.view_file(index);
+            self.view_file(ui.ctx(), index);
         }
     }
 }

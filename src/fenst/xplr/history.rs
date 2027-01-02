@@ -25,10 +25,11 @@ pub enum Kind {
     Address,
     Image,
     External,
+    Archive,
 }
 
 impl Kind {
-    const ALL: [Self; 11] = [
+    const ALL: [Self; 12] = [
         Self::Folder,
         Self::File,
         Self::Filter,
@@ -40,12 +41,13 @@ impl Kind {
         Self::Address,
         Self::Image,
         Self::External,
+        Self::Archive,
     ];
 
     // All file actions share one list. The last successful open determines the action.
     fn List(self) -> usize {
         match self {
-            Self::Image | Self::External => Self::File as usize,
+            Self::Image | Self::External | Self::Archive => Self::File as usize,
             _ => self as usize,
         }
     }
@@ -53,7 +55,7 @@ impl Kind {
     pub fn Title(self) -> &'static str {
         match self {
             Self::Folder => "Recent folders",
-            Self::File | Self::Image | Self::External => "Recent files",
+            Self::File | Self::Image | Self::External | Self::Archive => "Recent files",
             Self::Filter => "Recent filters",
             Self::Find => "Recent searches",
             Self::Replace => "Recent replacements",
@@ -155,7 +157,7 @@ impl History {
             if value.is_empty()
                 || (matches!(
                     kind,
-                    Kind::File | Kind::External | Kind::Image | Kind::Folder
+                    Kind::File | Kind::External | Kind::Image | Kind::Folder | Kind::Archive
                 ) && !Path::new(value).is_absolute())
             {
                 return Err(invalid());
