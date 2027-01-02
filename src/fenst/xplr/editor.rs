@@ -301,6 +301,7 @@ enum Confirmation {
     Replace,
     Back,
     Close,
+    Reload,
 }
 
 /// Owns the active document, search query, background worker channel and dialog flags.
@@ -311,6 +312,8 @@ pub struct Editor {
     _query: Query,
     _replace: String,
     _preserve: bool,
+    _show_replace: bool,
+    _back_requested: bool,
     _focus: bool,
     _note: String,
     _results: Option<Results>,
@@ -323,6 +326,170 @@ pub struct Editor {
 impl Editor {
     pub fn document_path(&self) -> Option<&Path> {
         self._doc.as_ref().map(|d| d._path.as_path())
+    }
+
+    pub fn has_document(&self) -> bool {
+        self._doc.is_some()
+    }
+
+    pub fn dirty(&self) -> bool {
+        self._doc.as_ref().is_some_and(|d| d._text != d._original)
+    }
+
+    pub fn busy(&self) -> bool {
+        self._replacing || self._confirm.is_some()
+    }
+
+    pub fn request_back(&mut self) {
+        self._back_requested = true;
+    }
+
+    pub fn save_document(&mut self) {
+        self.save();
+    }
+
+    pub fn document_text(&self) -> Option<&str> {
+        self._doc.as_ref().map(|d| d._text.as_str())
+    }
+
+    pub fn query_mut(&mut self) -> &mut String {
+        &mut self._query.find
+    }
+
+    pub fn query(&self) -> &str {
+        &self._query.find
+    }
+
+    pub fn take_focus_request(&mut self) -> bool {
+        std::mem::take(&mut self._focus)
+    }
+
+    // Re-run find immediately when the top navigation search input changes.
+    pub fn apply_find(&mut self) {
+        self._note.clear();
+        self._results = None;
+        if let Some(doc) = &mut self._doc {
+            if let Err(e) = doc.find(&self._query) {
+                self._note = e;
+            }
+            doc._reveal = true;
+        }
+    }
+
+    // Step to the next match or start a folder search when Enter is pressed in the nav bar.
+    pub fn submit_find(&mut self, ctx: &Context, history: &mut History) {
+        if let Some(doc) = &mut self._doc {
+            if !self._query.find.is_empty() {
+                history.Remember(Kind::Find, &self._query.find);
+            }
+            if !doc._matches.is_empty() {
+                doc._current = (doc._current + 1) % doc._matches.len();
+                doc._reveal = true;
+            }
+        } else {
+            self.start_search(ctx, history);
+        }
+    }
+
+    pub fn reload_document(&mut self) {
+        if self.busy() {
+            return;
+        }
+        if self.dirty() {
+            self._confirm = Some(Confirmation::Reload);
+            return;
+        }
+        self.do_reload();
+    }
+
+    fn do_reload(&mut self) {
+        let Some(doc) = &self._doc else {
+            return;
+        };
+        let path = doc._path.clone();
+        let lang = doc._syntax.Language();
+        match Document::open(&path) {
+            Ok(mut fresh) => {
+                fresh._syntax.SetLanguage(lang);
+                if !self._query.find.is_empty() {
+                    let _ = fresh.find(&self._query);
+                }
+                self._doc = Some(fresh);
+                self._note = "Reloaded from disk.".into();
+            }
+            Err(e) => {
+                self._note = format!("Could not reload. {e}");
+            }
+        }
+    }
+
+    pub fn query_case(&mut self) -> &mut bool {
+        &mut self._query.case
+    }
+
+    pub fn query_whole(&mut self) -> &mut bool {
+        &mut self._query.whole
+    }
+
+    pub fn query_regex(&mut self) -> &mut bool {
+        &mut self._query.regex
+    }
+
+    pub fn toggle_replace(&mut self) {
+        self._show_replace = !self._show_replace;
+    }
+
+    pub fn show_replace(&self) -> bool {
+        self._show_replace
+    }
+
+    pub fn step_match(&mut self, delta: isize, history: &mut History) {
+        if let Some(doc) = &mut self._doc {
+            if !self._query.find.is_empty() {
+                history.Remember(Kind::Find, &self._query.find);
+            }
+            if !doc._matches.is_empty() {
+                doc._current = (doc._current as isize + delta)
+                    .rem_euclid(doc._matches.len() as isize)
+                    as usize;
+                doc._reveal = true;
+            }
+        }
+    }
+
+    pub fn match_status(&self) -> Option<String> {
+        let doc = self._doc.as_ref()?;
+        if self._query.find.is_empty() {
+            return None;
+        }
+        let n = doc._matches.len();
+        Some(if n == 0 {
+            "No matches".into()
+        } else {
+            format!("{} of {n}", doc._current + 1)
+        })
+    }
+
+    pub fn language(&self) -> Option<Language> {
+        self._doc.as_ref().map(|d| d._syntax.Language())
+    }
+
+    pub fn set_language(&mut self, language: Language) {
+        if let Some(doc) = &mut self._doc {
+            doc._syntax.SetLanguage(language);
+        }
+    }
+
+    pub fn language_choices() -> &'static [Language] {
+        &Language::ALL
+    }
+
+    pub fn language_tooltip(&self) -> &'static str {
+        if self.dirty() {
+            "Unsaved · UTF-8 — Syntax highlighting"
+        } else {
+            "UTF-8 — Syntax highlighting"
+        }
     }
 
     pub fn can_leave(&mut self) -> bool {
@@ -443,131 +610,88 @@ impl Editor {
     }
 
     fn find_bar(&mut self, ui: &mut Ui, history: &mut History) {
-        let mut changed = false;
-        let mut run = false;
-        let mut step = 0isize;
         let mut replace = false;
         let mut all = false;
-        ui.horizontal_wrapped(|ui| {
-            ui.label("Find");
-            let search = crate::ui::history_input(
-                ui,
-                history,
-                Kind::Find,
-                &mut self._query.find,
-                "Find text",
-                226.,
-            );
-            if self._focus {
-                search.request_focus();
-                self._focus = false;
-            }
-            run = search.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-            changed = search.changed();
-            changed |= ui
-                .toggle_value(&mut self._query.case, "Aa")
-                .on_hover_text("Match case")
-                .changed();
-            changed |= ui
-                .toggle_value(&mut self._query.whole, "Word")
-                .on_hover_text("Whole words")
-                .changed();
-            changed |= ui
-                .toggle_value(&mut self._query.regex, ".*")
-                .on_hover_text("Regular expression")
-                .changed();
-            if let Some(doc) = &self._doc {
-                if ui.button(ic::ARROW_UP).on_hover_text("Previous").clicked() {
-                    step = -1;
-                }
-                if ui.button(ic::ARROW_DOWN).on_hover_text("Next").clicked()
-                    || run
-                    || ui.input(|i| i.key_pressed(Key::F3))
-                {
-                    step = 1;
-                }
-                let n = doc._matches.len();
-                ui.label(if n == 0 {
-                    "No matches".into()
-                } else {
-                    format!("{} of {n}", doc._current + 1)
+        if let Some(doc) = &mut self._doc
+            && ui.input(|i| i.key_pressed(Key::F3))
+            && !doc._matches.is_empty()
+        {
+            doc._current = (doc._current + 1) % doc._matches.len();
+            doc._reveal = true;
+        }
+        if !self._show_replace && self._doc.is_some() {
+            if self.dirty() {
+                ui.horizontal(|ui| {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.colored_label(Color32::from_rgb(180, 90, 0), "Unsaved");
+                    });
                 });
-            } else {
-                run |= ui
-                    .button(format!("{}  Search folder", ic::MAGNIFYING_GLASS))
-                    .clicked();
             }
-        });
-        ui.horizontal_wrapped(|ui| {
-            ui.label("With");
-            crate::ui::history_input(
-                ui,
-                history,
-                Kind::Replace,
-                &mut self._replace,
-                "Replace with",
-                226.,
-            );
-            ui.checkbox(&mut self._preserve, "Preserve case");
-            if self._doc.is_some() {
-                replace = ui.button("Replace").clicked();
-                all = ui
-                    .add(Button::new(RichText::new("Replace all").color(WHITE)).fill(BLUE))
-                    .clicked();
-            } else {
-                let enabled = self
-                    ._results
-                    .as_ref()
-                    .is_some_and(|r| !r.limited && r.files.iter().any(|f| f.included))
-                    && !changed;
+            return;
+        }
+        if self._doc.is_none() {
+            ui.horizontal(|ui| {
                 if ui
-                    .add_enabled(enabled, Button::new("Replace in selected files…"))
+                    .button(format!("{}  Search folder", ic::MAGNIFYING_GLASS))
                     .clicked()
                 {
-                    self._confirm = Some(Confirmation::Replace);
+                    self.start_search(ui.ctx(), history);
                 }
-            }
-        });
-        if changed {
-            self._note.clear();
-            self._results = None;
+            });
         }
-        if let Some(doc) = &mut self._doc {
-            if step != 0 {
-                history.Remember(Kind::Find, &self._query.find);
-            }
-            if changed {
-                if let Err(e) = doc.find(&self._query) {
-                    self._note = e;
-                }
-                doc._reveal = true;
-            } else if step != 0 && !doc._matches.is_empty() {
-                doc._current =
-                    (doc._current as isize + step).rem_euclid(doc._matches.len() as isize) as usize;
-                doc._reveal = true;
-            }
-            if !doc._matches.is_empty() && (replace || all) {
-                let current = doc._current;
-                let n = if all { doc._matches.len() } else { 1 };
-                match self._query.replace(
-                    &doc._text,
-                    &self._replace,
-                    self._preserve,
-                    replace.then_some(current),
-                ) {
-                    Ok(text) => {
-                        history.Remember(Kind::Find, &self._query.find);
-                        history.Remember(Kind::Replace, &self._replace);
-                        doc._text = text;
-                        doc.rescan();
-                        doc._reveal = true;
-                        self._note = format!("{n} replacements. Save to write changes.");
+        if self._show_replace {
+            ui.horizontal_wrapped(|ui| {
+                ui.label("With");
+                crate::ui::history_input(
+                    ui,
+                    history,
+                    Kind::Replace,
+                    &mut self._replace,
+                    "Replace with",
+                    226.,
+                );
+                ui.checkbox(&mut self._preserve, "Preserve case");
+                if self._doc.is_some() {
+                    replace = ui.button("Replace").clicked();
+                    all = ui
+                        .add(Button::new(RichText::new("Replace all").color(WHITE)).fill(BLUE))
+                        .clicked();
+                } else {
+                    let enabled = self
+                        ._results
+                        .as_ref()
+                        .is_some_and(|r| !r.limited && r.files.iter().any(|f| f.included));
+                    if ui
+                        .add_enabled(enabled, Button::new("Replace in selected files…"))
+                        .clicked()
+                    {
+                        self._confirm = Some(Confirmation::Replace);
                     }
-                    Err(e) => self._note = e,
                 }
+            });
+        }
+        if let Some(doc) = &mut self._doc
+            && !doc._matches.is_empty()
+            && (replace || all)
+        {
+            let current = doc._current;
+            let n = if all { doc._matches.len() } else { 1 };
+            match self._query.replace(
+                &doc._text,
+                &self._replace,
+                self._preserve,
+                replace.then_some(current),
+            ) {
+                Ok(text) => {
+                    history.Remember(Kind::Find, &self._query.find);
+                    history.Remember(Kind::Replace, &self._replace);
+                    doc._text = text;
+                    doc.rescan();
+                    doc._reveal = true;
+                    self._note = format!("{n} replacements. Save to write changes.");
+                }
+                Err(e) => self._note = e,
             }
-        } else if run {
-            self.start_search(ui.ctx(), history);
         }
     }
 
@@ -645,9 +769,9 @@ impl Editor {
         }
     }
 
-    pub fn show(&mut self, ctx: &Context, history: &mut History) -> bool {
+    pub fn show(&mut self, ctx: &Context, history: &mut History, allow_escape: bool) -> bool {
         self.poll();
-        let mut back = false;
+        let mut back = std::mem::take(&mut self._back_requested);
         let dirty = self._doc.as_ref().is_some_and(|d| d._text != d._original);
         let closing = ctx.input(|i| i.viewport().close_requested());
         if closing && (dirty || self._replacing) {
@@ -657,23 +781,29 @@ impl Editor {
             }
         }
         if self._confirm.is_none() && self._pending.is_none() {
-            if ctx
-                .input(|i| i.modifiers.command && (i.key_pressed(Key::F) || i.key_pressed(Key::H)))
-            {
+            if ctx.input(|i| i.modifiers.command && i.key_pressed(Key::F)) {
+                self._focus = true;
+            }
+            if ctx.input(|i| i.modifiers.command && i.key_pressed(Key::H)) {
+                self._show_replace = true;
                 self._focus = true;
             }
             if ctx.input(|i| i.modifiers.command && i.key_pressed(Key::S)) {
                 self.save();
             }
-            if !Popup::is_any_open(ctx) {
-                back = ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
+            if allow_escape && !Popup::is_any_open(ctx) {
+                back |= ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
             }
         }
         CentralPanel::default()
-            .frame(Frame::new().inner_margin(18).fill(Color32::WHITE))
+            .frame(
+                Frame::new()
+                    .inner_margin(vec2(18., 8.))
+                    .fill(Color32::WHITE),
+            )
             .show(ctx, |ui| {
-                ui.spacing_mut().interact_size.y = 28.;
-                ui.spacing_mut().item_spacing = vec2(8., 8.);
+                ui.spacing_mut().interact_size.y = 26.;
+                ui.spacing_mut().item_spacing = vec2(6., 6.);
                 ui.style_mut()
                     .visuals
                     .widgets
@@ -683,59 +813,6 @@ impl Editor {
                 if self._confirm.is_some() {
                     ui.disable();
                 }
-                ui.horizontal(|ui| {
-                    back |= ui
-                        .add_enabled(
-                            !self._replacing,
-                            Button::new(format!("{}  Back", ic::ARROW_LEFT)),
-                        )
-                        .clicked();
-                    if self._doc.is_some()
-                        && ui
-                            .add(
-                                Button::new(
-                                    RichText::new(format!("{}  Save", ic::FLOPPY_DISK))
-                                        .color(WHITE),
-                                )
-                                .fill(BLUE),
-                            )
-                            .clicked()
-                    {
-                        self.save();
-                    }
-                    if let Some(doc) = &mut self._doc {
-                        let mut language = doc._syntax.Language();
-                        ComboBox::from_id_salt("editor-language")
-                            .width(114.)
-                            .selected_text(language.Name())
-                            .show_ui(ui, |ui| {
-                                for choice in Language::ALL {
-                                    ui.selectable_value(&mut language, choice, choice.Name());
-                                }
-                            })
-                            .response
-                            .on_hover_text("Syntax highlighting for this document");
-                        doc._syntax.SetLanguage(language);
-                    }
-                    let path = self
-                        ._doc
-                        .as_ref()
-                        .map(|d| &d._path)
-                        .or(self._root.as_ref())
-                        .unwrap();
-                    let tag = if self._doc.is_none() {
-                        "Find in folder"
-                    } else if dirty {
-                        "Unsaved"
-                    } else {
-                        "UTF-8"
-                    };
-                    ui.add(
-                        Label::new(RichText::new(format!("{tag}    {}", path.display())).strong())
-                            .truncate(),
-                    );
-                });
-                ui.separator();
                 if back {
                     ui.memory_mut(|m| m.stop_text_input());
                 }
@@ -761,7 +838,10 @@ impl Editor {
             let mut cancel = false;
             let modal = Modal::new(Id::new("editor-confirm")).show(ctx, |ui| {
                 ui.set_width(380.);
-                if action != Confirmation::Replace {
+                if action == Confirmation::Reload {
+                    ui.heading("Reload from disk?");
+                    ui.label("Discard unsaved edits and reload this file from disk?");
+                } else if action != Confirmation::Replace {
                     ui.heading("Discard unsaved edits?");
                     ui.label(if action == Confirmation::Close {
                         "Close Xplr without saving this file?"
@@ -778,7 +858,11 @@ impl Editor {
                 }
                 ui.horizontal(|ui| {
                     cancel = ui.button("Cancel").clicked();
-                    let label = if action == Confirmation::Replace { "Replace files" } else { "Discard" };
+                    let label = match action {
+                        Confirmation::Replace => "Replace files",
+                        Confirmation::Reload => "Reload",
+                        _ => "Discard",
+                    };
                     accept = ui.button(label).clicked();
                 });
             });
@@ -792,6 +876,7 @@ impl Editor {
                         history.Remember(Kind::Replace, &self._replace);
                         self.run_replace(ctx);
                     }
+                    Confirmation::Reload => self.do_reload(),
                     Confirmation::Back => back = true,
                     Confirmation::Close => {
                         ctx.send_viewport_cmd(ViewportCommand::Close);

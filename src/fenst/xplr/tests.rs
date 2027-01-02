@@ -870,6 +870,7 @@ fn make_app(path: &Path) -> (Context, Explorer) {
     app.set_compact(false);
     app.set_extensions(true);
     app.set_click_preview(false);
+    app.set_icons_only(false);
     app.browser.set_show_hidden(false);
     app.icon_theme = ui::IconTheme::Xplr;
     ready(&mut app);
@@ -1050,6 +1051,7 @@ fn gui_history_find_and_replace_recall() {
         output
             .shapes
             .into_iter()
+            .rev()
             .find_map(|shape| {
                 if let Shape::Text(t) = shape.shape
                     && t.galley.text() == egui_phosphor::regular::CARET_DOWN
@@ -1066,7 +1068,15 @@ fn gui_history_find_and_replace_recall() {
     click(&mut app, &ctx, find);
     let needle = history_label(&mut app, &ctx, "needle");
     click(&mut app, &ctx, needle);
-    pane_label(&mut app, &ctx, "1 of 2");
+    assert_eq!(
+        app.editor
+            .as_ref()
+            .and_then(|e| e.match_status())
+            .as_deref(),
+        Some("1 of 2")
+    );
+    let toggle_replace = pane_label(&mut app, &ctx, egui_phosphor::regular::ARROWS_LEFT_RIGHT);
+    click(&mut app, &ctx, toggle_replace);
     let replace = arrow(&mut app, "Replace with");
     click(&mut app, &ctx, replace);
     let thread = history_label(&mut app, &ctx, "thread");
@@ -1387,7 +1397,13 @@ fn folder_preview_opens_the_clicked_unicode_match() {
     pane_label(&mut app, &ctx, "4 matches in 1 file");
     let third = pane_label(&mut app, &ctx, "4   third needle");
     click(&mut app, &ctx, third);
-    pane_label(&mut app, &ctx, "3 of 4");
+    assert_eq!(
+        app.editor
+            .as_ref()
+            .and_then(|e| e.match_status())
+            .as_deref(),
+        Some("3 of 4")
+    );
     assert_eq!(app.viewing(), Some(path.as_path()));
     assert_eq!(
         app.recents().At(crate::history::Kind::File, 0).value,
@@ -1411,6 +1427,8 @@ fn sibling_switch_keeps_find_and_folder_results() {
     app.find_in_files();
     frame(&mut app, &ctx, vec![]);
     frame(&mut app, &ctx, vec![Event::Text("needle".into())]);
+    let toggle_replace = pane_label(&mut app, &ctx, egui_phosphor::regular::ARROWS_LEFT_RIGHT);
+    click(&mut app, &ctx, toggle_replace);
     let replacement = pane_label(&mut app, &ctx, "Replace with");
     click(&mut app, &ctx, replacement);
     frame(&mut app, &ctx, vec![Event::Text("thread".into())]);
@@ -1418,13 +1436,25 @@ fn sibling_switch_keeps_find_and_folder_results() {
     click(&mut app, &ctx, search);
     let result = pane_label(&mut app, &ctx, "a.txt");
     click(&mut app, &ctx, result);
-    pane_label(&mut app, &ctx, "1 of 1");
+    assert_eq!(
+        app.editor
+            .as_ref()
+            .and_then(|e| e.match_status())
+            .as_deref(),
+        Some("1 of 1")
+    );
     for name in ["b.txt", "d.png", "b.txt"] {
         let pos = tree_pos(&mut app, &ctx, name);
         click(&mut app, &ctx, pos);
         assert_eq!(app.viewing(), Some(root.join(name).as_path()));
         if name == "b.txt" {
-            pane_label(&mut app, &ctx, "1 of 2");
+            assert_eq!(
+                app.editor
+                    .as_ref()
+                    .and_then(|e| e.match_status())
+                    .as_deref(),
+                Some("1 of 2")
+            );
             pane_label(&mut app, &ctx, "thread");
         } else {
             pane_label(&mut app, &ctx, "4 × 2 px");

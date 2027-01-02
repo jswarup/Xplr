@@ -47,11 +47,15 @@ fn count(n: usize) -> String {
 impl Explorer {
     pub fn draw(&mut self, ctx: &Context) {
         self.poll();
+        let had_popup = Popup::is_any_open(ctx);
         let viewing = self.editor.is_some() || self.preview_path().is_some();
-        if !viewing && !Popup::is_any_open(ctx) {
+        let editing = self.editor.is_some();
+        if !viewing && !had_popup {
             self.shortcuts(ctx);
         }
-        let tools = if self.classic && !self.icons_only() {
+        let tools = if editing {
+            0.
+        } else if self.classic && !self.icons_only() {
             72.
         } else {
             48.
@@ -69,7 +73,9 @@ impl Explorer {
                 }
                 let r = ui.max_rect();
                 self.navigation(ui, r.with_max_y(r.top() + 52.));
-                self.toolbar(ui, r.with_min_y(r.top() + 52.));
+                if !editing {
+                    self.toolbar(ui, r.with_min_y(r.top() + 52.));
+                }
             });
         let max_side = (ctx.content_rect().width() - 560.).clamp(162., 520.);
         SidePanel::left("folders")
@@ -92,7 +98,7 @@ impl Explorer {
             return;
         }
         if let Some((editor, history)) = self.editor_with_history() {
-            if editor.show(ctx, history) {
+            if editor.show(ctx, history, !had_popup) {
                 self.editor = None;
                 self.refresh(ctx);
             } else if let Some(path) = editor.document_path().map(PathBuf::from)

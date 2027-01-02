@@ -144,7 +144,6 @@ impl Explorer {
         let actions = [
             (ic::FOLDER_PLUS, "New folder", "Ctrl+Shift+N", !viewing),
             (ic::SCISSORS, "Cut", "Ctrl+X", !viewing && n > 0),
-            (ic::COPY, "Copy", "Ctrl+C", !viewing && n > 0),
             (
                 ic::CLIPBOARD,
                 "Paste",
@@ -154,23 +153,20 @@ impl Explorer {
             (ic::PENCIL_SIMPLE, "Rename", "F2", !viewing && n == 1),
             (ic::TRASH, "Trash", "Delete", !viewing && n > 0),
             (ic::FILE_ARROW_UP, "Move to", "Ctrl+M", !viewing && n > 0),
-            (ic::LINK_SIMPLE, "Copy as path", "Ctrl+Shift+C", true),
-            (ic::TERMINAL_WINDOW, "Terminal", "Open in terminal", true),
             if image_file {
                 (ic::IMAGE, "View image", "Space / F4", !viewing)
             } else {
                 (ic::NOTE, "Edit text", "F4", !viewing && text_file)
             },
-            (ic::FILE_SEARCH, "Find text", "Ctrl+Shift+F", n <= 1),
         ];
         let compact = r.width() < if self.classic { 960. } else { 780. };
         for (i, (icon, title, key, enabled)) in actions.into_iter().enumerate() {
-            if archive && i != 7 || pc && (n != 1 || !matches!(i, 7 | 8 | 10)) {
+            if archive || pc {
                 continue;
             }
             let hint = format!("{title}    {key}");
             let clicked = if self.classic && !compact && !icons_only {
-                let width = if i == 0 || i == 7 { 80. } else { 58. };
+                let width = if i == 0 { 80. } else { 58. };
                 let tile = area(x, y - 32., width, 64.);
                 let res = ui
                     .allocate_rect(
@@ -185,12 +181,12 @@ impl Explorer {
                 if enabled && res.hovered() {
                     ui.painter().rect_filled(tile, 2, ACTIVE);
                 }
-                if i == 0 || i == 5 || i == 8 {
+                if i == 0 || i == 4 || i == 6 {
                     let divider = tile.right() + 3.;
                     line(ui, pos2(divider, y - 23.), pos2(divider, y + 23.));
                     x += 6.;
                 }
-                let color = if i == 5 { RED } else { BLUE };
+                let color = if i == 4 { RED } else { BLUE };
                 centered(
                     ui,
                     pos2(tile.center().x, y - 10.),
@@ -249,7 +245,7 @@ impl Explorer {
                 let clicked =
                     icon_button(ui, area(x, y - 16., 32., 32.), icon, &hint, enabled, false);
                 x += if compact { 33. } else { 37. };
-                if i == 5 && !compact {
+                if i == 4 && !compact {
                     line(ui, pos2(x + 4., y - 11.), pos2(x + 4., y + 11.));
                     x += 14.;
                 }
@@ -259,15 +255,11 @@ impl Explorer {
                 match i {
                     0 => self.prompt(Dialog::Create),
                     1 => self.copy(&ctx, true),
-                    2 => self.copy(&ctx, false),
-                    3 => self.paste(&ctx),
-                    4 => self.rename(),
-                    5 => self.trash(),
-                    6 => self.move_to(),
-                    7 => self.copy_path(&ctx),
-                    8 => self.terminal_here(),
-                    9 => self.edit(),
-                    _ => self.find_in_files(),
+                    2 => self.paste(&ctx),
+                    3 => self.rename(),
+                    4 => self.trash(),
+                    5 => self.move_to(),
+                    _ => self.edit(),
                 }
             }
         }

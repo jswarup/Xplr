@@ -16,7 +16,7 @@ pub(super) const FONT_SIZE: f32 = 15.;
 
 /// Syntax selected for one open document.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Language {
+pub enum Language {
     Plain,
     C,
     Cpp,
@@ -58,7 +58,7 @@ impl Language {
         }
     }
 
-    pub(super) fn Name(self) -> &'static str {
+    pub fn Name(self) -> &'static str {
         match self {
             Self::Plain => "Plain text",
             Self::C => "C",
