@@ -25,6 +25,10 @@ use syntax::{Language, Syntax};
 pub(super) struct ReadOnlyText {
     _text: String,
     _syntax: Syntax,
+    _find: String,
+    _matches: usize,
+    _current: usize,
+    _copied: bool,
 }
 
 impl ReadOnlyText {
@@ -32,11 +36,66 @@ impl ReadOnlyText {
         Self {
             _text: text,
             _syntax: Syntax::New(path),
+            _find: String::new(),
+            _matches: 0,
+            _current: 0,
+            _copied: false,
+        }
+    }
+
+    // Recompute simple case-insensitive match count for the read-only find bar.
+    fn update_matches(&mut self) {
+        if self._find.is_empty() {
+            self._matches = 0;
+            self._current = 0;
+            return;
+        }
+        let needle = self._find.to_lowercase();
+        let haystack = self._text.to_lowercase();
+        self._matches = haystack.matches(&needle).count();
+        if self._matches == 0 || self._current >= self._matches {
+            self._current = 0;
         }
     }
 
     // A borrowed str allows selection and copying without accepting edits.
     pub(super) fn show(&mut self, ui: &mut Ui, path: &Path) {
+        ui.horizontal_wrapped(|ui| {
+            ui.weak(format!("Read-only · {} bytes", self._text.len()));
+            ui.separator();
+            let copy_label = if self._copied { "Copied" } else { "Copy all" };
+            if ui.button(format!("{}  {copy_label}", ic::COPY)).clicked() {
+                ui.ctx().copy_text(self._text.clone());
+                self._copied = true;
+            }
+            ui.separator();
+            let edit = ui.add(
+                TextEdit::singleline(&mut self._find)
+                    .hint_text("Find…")
+                    .desired_width(140.),
+            );
+            if edit.changed() {
+                self._current = 0;
+                self.update_matches();
+            }
+            if !self._find.is_empty() {
+                let status = if self._matches == 0 {
+                    "0 matches".to_string()
+                } else {
+                    format!("{} of {}", self._current + 1, self._matches)
+                };
+                ui.weak(status);
+                if self._matches > 1 {
+                    if ui.small_button(ic::CARET_UP).clicked() {
+                        self._current = (self._current + self._matches - 1) % self._matches;
+                    }
+                    if ui.small_button(ic::CARET_DOWN).clicked() {
+                        self._current = (self._current + 1) % self._matches;
+                    }
+                }
+            }
+        });
+        ui.separator();
         ScrollArea::both().id_salt(path).show(ui, |ui| {
             let mut layout = |ui: &Ui, buffer: &dyn TextBuffer, width: f32| {
                 let job = self._syntax.Layout(buffer.as_str(), width);

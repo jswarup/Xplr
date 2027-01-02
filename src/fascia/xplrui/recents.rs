@@ -56,9 +56,12 @@ pub(crate) fn history_button(
     rect: Rect,
 ) -> Option<Item> {
     let id = ui.make_persistent_id(("recents", kind as u8));
-    let res = ui
-        .interact(rect, id, Sense::click())
-        .on_hover_text(kind.Title());
+    let hint = if kind == Kind::Folder {
+        "Recent folders and files"
+    } else {
+        kind.Title()
+    };
+    let res = ui.interact(rect, id, Sense::click()).on_hover_text(hint);
     if res.hovered() || Popup::is_id_open(ui.ctx(), id.with("menu")) {
         ui.painter().rect_filled(rect, 4, HOVER);
     }
@@ -89,17 +92,25 @@ pub(crate) fn history_button(
     let mut choice = None;
     Popup::menu(&res)
         .id(id.with("menu"))
-        .width(360.)
+        .width(440.)
         .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
         .show(|ui| {
-            ui.set_width(344.);
-            let typed = kind == Kind::Folder && history.Len(Kind::Address) > 0;
-            choice = history_list(ui, history, kind, if typed { 140. } else { 224. });
-            if typed {
+            ui.set_width(424.);
+            if kind == Kind::Folder {
+                let typed = history.Len(Kind::Address) > 0;
+                choice = history_list(ui, history, Kind::Folder, 140.);
                 ui.separator();
-                if let Some(item) = history_list(ui, history, Kind::Address, 112.) {
+                if let Some(item) = history_list(ui, history, Kind::File, 140.) {
                     choice = Some(item);
                 }
+                if typed {
+                    ui.separator();
+                    if let Some(item) = history_list(ui, history, Kind::Address, 112.) {
+                        choice = Some(item);
+                    }
+                }
+            } else {
+                choice = history_list(ui, history, kind, 224.);
             }
             if choice.is_some() {
                 ui.close();
@@ -108,7 +119,38 @@ pub(crate) fn history_button(
     choice
 }
 
-// Keep the filename visible even when a long parent directory needs truncation.
+// Trim leading path segments with ".../" so the tail and filename stay visible.
+pub(super) fn left_trim_path(ui: &Ui, text: &str, max_width: f32, font: &FontId) -> String {
+    let fits = |candidate: &str| {
+        ui.painter()
+            .layout_no_wrap(candidate.to_owned(), font.clone(), INK)
+            .size()
+            .x
+            <= max_width
+    };
+    if max_width <= 0. || fits(text) {
+        return text.to_owned();
+    }
+    let mut offset = 0;
+    while let Some(pos) = text[offset..].find(['/', '\\']) {
+        let next = offset + pos + 1;
+        let candidate = format!(".../{}", &text[next..]);
+        if fits(&candidate) {
+            return candidate;
+        }
+        offset = next;
+    }
+    let tail = &text[offset..];
+    for (idx, _) in tail.char_indices() {
+        let candidate = format!(".../{}", &tail[idx..]);
+        if fits(&candidate) {
+            return candidate;
+        }
+    }
+    ".../".to_owned()
+}
+
+// Show only the full path on one line, left-trimmed with ".../" when wider than the row.
 fn history_label(ui: &Ui, body: Rect, item: &Item) {
     let icon = match item.kind {
         Kind::Folder => ic::FOLDER,
@@ -122,32 +164,18 @@ fn history_label(ui: &Ui, body: Rect, item: &Item) {
         }
     };
     centered(ui, body.left_center() + vec2(14., 0.), icon, 18., BLUE);
-    let text = body.with_min_x(body.left() + 30.);
-    let name = std::path::Path::new(&item.value)
-        .file_name()
-        .and_then(|s| s.to_str());
-    if let Some(name) = name {
-        label(ui, text.with_max_y(text.center().y), name, 14., INK);
-        label(
-            ui,
-            text.with_min_y(text.center().y),
-            &item.value,
-            12.,
-            MUTED,
-        );
-    } else {
-        label(ui, text, &item.value, 14., INK);
-    }
+    let text = body
+        .with_min_x(body.left() + 30.)
+        .with_max_x(body.right() - 4.);
+    let font = FontId::proportional(13.);
+    let display = left_trim_path(ui, &item.value, text.width(), &font);
+    label(ui, text, &display, 13., INK);
 }
 
 // Virtualize long lists and apply any deletion only after painting the visible rows.
 fn history_list(ui: &mut Ui, history: &mut History, kind: Kind, height: f32) -> Option<Item> {
     let count = history.Len(kind);
-    let row_height = if matches!(kind, Kind::Folder | Kind::File) {
-        44.
-    } else {
-        28.
-    };
+    let row_height = 28.;
     let mut choice = None;
     let mut remove = None;
     let mut clear = false;

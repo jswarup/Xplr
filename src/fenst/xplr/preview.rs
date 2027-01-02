@@ -85,8 +85,15 @@ enum Content {
     Text(String),
 }
 
+/// Result envelope tagged with the originating preview generation.
+struct Loaded {
+    generation: u64,
+    result: Result<Content, String>,
+    member: Option<archive::MemberInfo>,
+}
+
 // Read a single member on demand. Never launch files or follow links from an archive.
-fn read_member(root: &Path, path: &Path) -> Result<Content, String> {
+fn read_member(root: &Path, path: &Path) -> (Result<Content, String>, Option<archive::MemberInfo>) {
     let image = image_extension(
         &path
             .file_name()
@@ -94,19 +101,26 @@ fn read_member(root: &Path, path: &Path) -> Result<Content, String> {
             .to_string_lossy()
             .to_lowercase(),
     );
-    let limit = if image { 64 } else { 4 } * 1024 * 1024;
-    let bytes = archive::Read(root, path, limit).map_err(|e| e.to_string())?;
-    if image {
-        let reader = ImageReader::new(Cursor::new(bytes))
-            .with_guessed_format()
-            .map_err(|e| e.to_string())?;
-        return Ok(Content::Image(thumbnail(read_pixels(reader)?)));
-    }
-    let text = String::from_utf8(bytes)
-        .ok()
-        .filter(|s| !s.contains('\0'))
-        .ok_or("Choose a UTF-8 text file or a supported image.")?;
-    Ok(Content::Text(text))
+    let result = if image {
+        archive::Read(root, path, 64 * 1024 * 1024)
+            .map_err(|e| e.to_string())
+            .and_then(|bytes| {
+                let reader = ImageReader::new(Cursor::new(bytes))
+                    .with_guessed_format()
+                    .map_err(|e| e.to_string())?;
+                Ok(Content::Image(thumbnail(read_pixels(reader)?)))
+            })
+    } else {
+        archive::ReadText(root, path, 4 * 1024 * 1024)
+            .map(Content::Text)
+            .map_err(|e| e.to_string())
+    };
+    let member = if result.is_err() {
+        archive::Stat(root, path).ok()
+    } else {
+        None
+    };
+    (result, member)
 }
 
 pub fn save_copy(path: &Path, source: &DynamicImage, turns: u8) -> Result<PathBuf, String> {
@@ -134,10 +148,12 @@ pub fn save_copy(path: &Path, source: &DynamicImage, turns: u8) -> Result<PathBu
 #[derive(Default)]
 pub struct Preview {
     _path: PathBuf,
-    _loading: Option<Receiver<Result<Content, String>>>,
+    _generation: u64,
+    _loading: Option<Receiver<Loaded>>,
     _text: Option<ReadOnlyText>,
     // Keep the displayed texture and its full-resolution export source together.
     _loaded: Option<(TextureHandle, Arc<DynamicImage>)>,
+    _member: Option<archive::MemberInfo>,
     _caption: String,
     _expanded: bool,
     _turns: u8,
@@ -164,10 +180,13 @@ impl Preview {
     }
 
     pub fn invalidate(&mut self) {
+        self._generation = self._generation.wrapping_add(1);
         self._path.clear();
         self._text = None;
         self._loaded = None;
+        self._member = None;
         self._loading = None;
+        self._caption.clear();
         self._message.clear();
         self._expanded = false;
     }
@@ -177,39 +196,17 @@ impl Preview {
     }
 
     pub fn show(&mut self, ui: &mut Ui, path: &Path, archive: Option<&Path>) {
-        // Finish the previous decode before starting another sibling preview.
-        if let Some(rx) = &self._loading {
-            match rx.try_recv() {
-                Err(TryRecvError::Empty) => {
-                    ui.spinner();
-                    return;
-                }
-                Ok(Ok(Content::Text(text))) => {
-                    if path == self._path {
-                        self._text = Some(ReadOnlyText::new(path, text));
-                    }
-                }
-                Ok(Ok(Content::Image(decoded))) => {
-                    if path == self._path {
-                        self._caption =
-                            format!("{} × {} px", decoded.dimensions.0, decoded.dimensions.1);
-                        let texture =
-                            ui.ctx()
-                                .load_texture("preview", decoded.pixels, Default::default());
-                        self._loaded = Some((texture, decoded.source));
-                    }
-                }
-                Ok(Err(err)) => self._caption = format!("Preview unavailable. {err}"),
-                Err(_) => self._caption = "Preview interrupted.".into(),
-            }
-            self._loading = None;
-        }
+        // Start a new request immediately when the user switches previews.
         if path != self._path {
+            self._generation = self._generation.wrapping_add(1);
+            let generation = self._generation;
             self._path = path.into();
             self._text = None;
             self._turns = 0;
+            self._caption.clear();
             self._message.clear();
             self._loaded = None;
+            self._member = None;
             self._expanded = false;
             let (tx, rx) = mpsc::channel();
             self._loading = Some(rx);
@@ -217,15 +214,59 @@ impl Preview {
             let root = archive.map(PathBuf::from);
             let ctx = ui.ctx().clone();
             thread::spawn(move || {
-                let result = match root {
+                let (result, member) = match root {
                     Some(root) => read_member(&root, &path),
-                    None => decode(&path).map(Content::Image),
+                    None => (decode(&path).map(Content::Image), None),
                 };
-                let _ = tx.send(result);
+                let _ = tx.send(Loaded {
+                    generation,
+                    result,
+                    member,
+                });
                 ctx.request_repaint();
             });
             ui.spinner();
             return;
+        }
+        if let Some(rx) = &self._loading {
+            match rx.try_recv() {
+                Err(TryRecvError::Empty) => {
+                    ui.spinner();
+                    return;
+                }
+                Ok(loaded) if loaded.generation == self._generation && path == self._path => {
+                    match loaded.result {
+                        Ok(Content::Text(text)) => {
+                            self._text = Some(ReadOnlyText::new(path, text));
+                        }
+                        Ok(Content::Image(decoded)) => {
+                            self._caption =
+                                format!("{} × {} px", decoded.dimensions.0, decoded.dimensions.1);
+                            let texture = ui.ctx().load_texture(
+                                "preview",
+                                decoded.pixels,
+                                Default::default(),
+                            );
+                            self._loaded = Some((texture, decoded.source));
+                        }
+                        Err(err) => {
+                            self._caption = format!("Preview unavailable. {err}");
+                            self._member = loaded.member;
+                        }
+                    }
+                    self._loading = None;
+                }
+                Ok(_) => {
+                    // Drop stale results from an earlier preview request.
+                    self._loading = None;
+                }
+                Err(_) => {
+                    if path == self._path {
+                        self._caption = "Preview interrupted.".into();
+                    }
+                    self._loading = None;
+                }
+            }
         }
         if let Some(text) = &mut self._text {
             text.show(ui, path);
@@ -233,6 +274,29 @@ impl Preview {
         }
         let Some((tex, source)) = &self._loaded else {
             ui.label(&self._caption);
+            if let Some(info) = &self._member {
+                ui.add_space(6.);
+                let modified = info.modified.map_or_else(
+                    || "—".to_string(),
+                    |t| {
+                        chrono::DateTime::<chrono::Local>::from(t)
+                            .format("%Y-%m-%d %H:%M")
+                            .to_string()
+                    },
+                );
+                ui.weak(format!(
+                    "Size: {} bytes  ·  Compressed: {} bytes  ·  Modified: {modified}  ·  Method: {}{}{}",
+                    info.size,
+                    info.compressed_size,
+                    info.compression,
+                    if info.encrypted {
+                        "  ·  Encrypted"
+                    } else {
+                        ""
+                    },
+                    if info.symlink { "  ·  Symlink" } else { "" },
+                ));
+            }
             if !self._message.is_empty() {
                 ui.label(&self._message);
             }

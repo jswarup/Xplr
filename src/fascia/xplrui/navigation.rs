@@ -96,6 +96,13 @@ impl Explorer {
             {
                 self.set_click_preview(preview);
             }
+            let mut icons_only = self.icons_only();
+            if ui
+                .checkbox(&mut icons_only, "Icons only in toolbar")
+                .changed()
+            {
+                self.set_icons_only(icons_only);
+            }
             self.visibility_options(ui);
             if ui
                 .checkbox(&mut self.quick_access, "Show Quick Access")
@@ -150,11 +157,17 @@ impl Explorer {
             Kind::Folder,
             area(address.right() - 30., y + 3., 28., 28.),
         ) {
-            if item.kind == Kind::Address {
-                self.address = Some(item.value);
-                self.focus_address = true;
-            } else {
-                self.visit(&ctx, PathBuf::from(item.value));
+            match item.kind {
+                Kind::Address => {
+                    self.address = Some(item.value);
+                    self.focus_address = true;
+                }
+                Kind::Folder => {
+                    self.visit(&ctx, PathBuf::from(item.value));
+                }
+                _ => {
+                    self.open_recent(&ctx, item);
+                }
             }
         }
 

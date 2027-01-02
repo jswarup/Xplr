@@ -102,26 +102,35 @@ impl Explorer {
         let n = self.browser.selected_count();
         let pc = self.browser.is_pc();
         let archive = self.archive().is_some();
-        let text_file = n == 1
-            && !self
-                .browser
-                .entry(self.browser.first_selected().unwrap())
-                .folder;
+        let viewing = self.editor.is_some() || self.preview_path().is_some();
+        let selected_entry =
+            (n == 1).then(|| self.browser.entry(self.browser.first_selected().unwrap()));
+        let image_file = selected_entry.is_some_and(crate::preview::supported);
+        let text_file = selected_entry.is_some_and(|e| !e.folder);
         let mut x = r.left() + 12.;
         let y = r.center().y;
         if self.classic {
             ui.painter().rect_filled(r, 0, Color32::from_gray(246));
         }
+        let icons_only = self.icons_only();
         if archive {
-            centered(ui, pos2(x + 15., y), ic::PACKAGE, 23., BLUE);
-            label(
-                ui,
-                area(x + 36., r.top(), 150., r.height()),
-                "ZIP · Read-only",
-                17.,
-                INK,
-            );
-            x += 190.;
+            if icons_only {
+                let badge = area(x, y - 16., 32., 32.);
+                ui.allocate_rect(badge, Sense::hover())
+                    .on_hover_text("ZIP · Read-only");
+                centered(ui, badge.center(), ic::PACKAGE, 22., BLUE);
+                x += 38.;
+            } else {
+                centered(ui, pos2(x + 15., y), ic::PACKAGE, 23., BLUE);
+                label(
+                    ui,
+                    area(x + 36., r.top(), 150., r.height()),
+                    "ZIP · Read-only",
+                    17.,
+                    INK,
+                );
+                x += 190.;
+            }
         } else if pc {
             label(
                 ui,
@@ -133,16 +142,25 @@ impl Explorer {
             x += 195.;
         }
         let actions = [
-            (ic::FOLDER_PLUS, "New folder", "Ctrl+Shift+N", true),
-            (ic::SCISSORS, "Cut", "Ctrl+X", n > 0),
-            (ic::COPY, "Copy", "Ctrl+C", n > 0),
-            (ic::CLIPBOARD, "Paste", "Ctrl+V", self.clipboard.is_some()),
-            (ic::PENCIL_SIMPLE, "Rename", "F2", n == 1),
-            (ic::TRASH, "Trash", "Delete", n > 0),
-            (ic::FILE_ARROW_UP, "Move to", "Ctrl+M", n > 0),
+            (ic::FOLDER_PLUS, "New folder", "Ctrl+Shift+N", !viewing),
+            (ic::SCISSORS, "Cut", "Ctrl+X", !viewing && n > 0),
+            (ic::COPY, "Copy", "Ctrl+C", !viewing && n > 0),
+            (
+                ic::CLIPBOARD,
+                "Paste",
+                "Ctrl+V",
+                !viewing && self.clipboard.is_some(),
+            ),
+            (ic::PENCIL_SIMPLE, "Rename", "F2", !viewing && n == 1),
+            (ic::TRASH, "Trash", "Delete", !viewing && n > 0),
+            (ic::FILE_ARROW_UP, "Move to", "Ctrl+M", !viewing && n > 0),
             (ic::LINK_SIMPLE, "Copy as path", "Ctrl+Shift+C", true),
             (ic::TERMINAL_WINDOW, "Terminal", "Open in terminal", true),
-            (ic::NOTE, "Edit text", "F4", text_file),
+            if image_file {
+                (ic::IMAGE, "View image", "Space / F4", !viewing)
+            } else {
+                (ic::NOTE, "Edit text", "F4", !viewing && text_file)
+            },
             (ic::FILE_SEARCH, "Find text", "Ctrl+Shift+F", n <= 1),
         ];
         let compact = r.width() < if self.classic { 960. } else { 780. };
@@ -151,7 +169,7 @@ impl Explorer {
                 continue;
             }
             let hint = format!("{title}    {key}");
-            let clicked = if self.classic && !compact {
+            let clicked = if self.classic && !compact && !icons_only {
                 let width = if i == 0 || i == 7 { 80. } else { 58. };
                 let tile = area(x, y - 32., width, 64.);
                 let res = ui
@@ -189,21 +207,44 @@ impl Explorer {
                 );
                 x += width;
                 enabled && res.clicked()
-            } else if i == 0 {
+            } else if i == 0 && !icons_only {
                 let tile = area(x, y - 17., 110., 34.);
                 let res = ui
-                    .allocate_rect(tile, Sense::click())
-                    .on_hover_cursor(CursorIcon::PointingHand)
+                    .allocate_rect(
+                        tile,
+                        if enabled {
+                            Sense::click()
+                        } else {
+                            Sense::hover()
+                        },
+                    )
                     .on_hover_text(hint);
-                if res.hovered() {
+                let res = if enabled {
+                    res.on_hover_cursor(CursorIcon::PointingHand)
+                } else {
+                    res
+                };
+                if enabled && res.hovered() {
                     ui.painter().rect_filled(tile, 4, HOVER);
                 }
-                centered(ui, tile.left_center() + vec2(18., 0.), icon, 20., BLUE);
-                centered(ui, tile.center() + vec2(11., 0.), title, 14., INK);
+                centered(
+                    ui,
+                    tile.left_center() + vec2(18., 0.),
+                    icon,
+                    20.,
+                    if enabled { BLUE } else { Color32::GRAY },
+                );
+                centered(
+                    ui,
+                    tile.center() + vec2(11., 0.),
+                    title,
+                    14.,
+                    if enabled { INK } else { Color32::GRAY },
+                );
                 x += 116.;
                 line(ui, pos2(x, y - 11.), pos2(x, y + 11.));
                 x += 5.;
-                res.clicked()
+                enabled && res.clicked()
             } else {
                 let clicked =
                     icon_button(ui, area(x, y - 16., 32., 32.), icon, &hint, enabled, false);
@@ -232,14 +273,37 @@ impl Explorer {
         }
 
         let right = r.right() - 12.;
-        let sort = area(right - 228., y - 17., 90., 34.);
-        let response = menu_button(ui, sort, ic::ARROWS_DOWN_UP, "Sort");
-        Popup::menu(&response).show(|ui| self.sort_menu(ui));
-        let view = area(right - 136., y - 17., 92., 34.);
-        let response = menu_button(ui, view, self.view().icon(), "View");
-        Popup::menu(&response)
-            .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
-            .show(|ui| self.view_menu(ui));
+        if icons_only {
+            let sort = area(right - 112., y - 16., 32., 32.);
+            let response = ui.allocate_rect(sort, Sense::click()).on_hover_text("Sort");
+            if response.hovered()
+                || Popup::is_id_open(ui.ctx(), Popup::default_response_id(&response))
+            {
+                ui.painter().rect_filled(sort, 4, HOVER);
+            }
+            centered(ui, sort.center(), ic::ARROWS_DOWN_UP, 18., BLUE);
+            Popup::menu(&response).show(|ui| self.sort_menu(ui));
+            let view = area(right - 76., y - 16., 32., 32.);
+            let response = ui.allocate_rect(view, Sense::click()).on_hover_text("View");
+            if response.hovered()
+                || Popup::is_id_open(ui.ctx(), Popup::default_response_id(&response))
+            {
+                ui.painter().rect_filled(view, 4, HOVER);
+            }
+            centered(ui, view.center(), self.view().icon(), 18., BLUE);
+            Popup::menu(&response)
+                .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
+                .show(|ui| self.view_menu(ui));
+        } else {
+            let sort = area(right - 228., y - 17., 90., 34.);
+            let response = menu_button(ui, sort, ic::ARROWS_DOWN_UP, "Sort");
+            Popup::menu(&response).show(|ui| self.sort_menu(ui));
+            let view = area(right - 136., y - 17., 92., 34.);
+            let response = menu_button(ui, view, self.view().icon(), "View");
+            Popup::menu(&response)
+                .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
+                .show(|ui| self.view_menu(ui));
+        }
         line(ui, pos2(right - 39., y - 11.), pos2(right - 39., y + 11.));
         let info = area(right - 32., y - 16., 32., 32.);
         let response = ui
@@ -305,7 +369,22 @@ impl Explorer {
         {
             self.open_external(&self.browser.entry(index).path.clone());
         }
-        if single && !folder && command(ui, ic::NOTE, "View / edit text") {
+        if single
+            && !folder
+            && command(
+                ui,
+                if crate::preview::supported(self.browser.entry(index)) {
+                    ic::IMAGE
+                } else {
+                    ic::NOTE
+                },
+                if crate::preview::supported(self.browser.entry(index)) {
+                    "Preview image"
+                } else {
+                    "View / edit text"
+                },
+            )
+        {
             self.edit();
         }
         if single && command(ui, ic::FILE_SEARCH, "Find and replace…") {

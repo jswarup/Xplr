@@ -728,7 +728,7 @@ fn gui_edit_save_and_discard_prompt() {
     app.browser.select(0, false, false);
     app.edit();
     frame(&mut app, &ctx, vec![]);
-    click(&mut app, &ctx, pos2(390., 204.));
+    click(&mut app, &ctx, pos2(390., 304.));
     frame(&mut app, &ctx, vec![Event::Text(" edit".into())]);
     frame(&mut app, &ctx, vec![key(Key::S, Modifiers::COMMAND)]);
     let saved = fs::read_to_string(&path).unwrap();
@@ -752,7 +752,7 @@ fn confirm_discard_resumes_window_close() {
     app.browser.select(0, false, false);
     app.edit();
     frame(&mut app, &ctx, vec![]);
-    click(&mut app, &ctx, pos2(390., 204.));
+    click(&mut app, &ctx, pos2(390., 304.));
     frame(&mut app, &ctx, vec![Event::Text(" draft".into())]);
 
     let input = || RawInput {
@@ -970,6 +970,26 @@ fn history_label(app: &mut Explorer, ctx: &Context, name: &str) -> Pos2 {
         .unwrap_or_else(|| panic!("Missing {name}"))
 }
 
+// Match a popup path row by suffix, allowing left-trimming with ".../".
+fn history_row(app: &mut Explorer, ctx: &Context, suffix: &str) -> Pos2 {
+    let draw = |app: &mut Explorer| ctx.run(RawInput::default(), |ctx| app.draw(ctx));
+    draw(app);
+    let output = draw(app);
+    output
+        .shapes
+        .iter()
+        .find_map(|shape| {
+            if let Shape::Text(t) = &shape.shape
+                && t.galley.text().ends_with(suffix)
+                && shape.clip_rect.contains(t.pos)
+            {
+                return Some(t.visual_bounding_rect().center());
+            }
+            None
+        })
+        .unwrap_or_else(|| panic!("Missing row ending with {suffix}"))
+}
+
 // A right-edge X must not navigate or delete the file. Reopening another row follows its parent.
 #[test]
 fn gui_history_files_reopen_and_remove() {
@@ -1004,7 +1024,7 @@ fn gui_history_files_reopen_and_remove() {
     assert!(root.join("second.txt").is_file());
     let remaining = app.recents().At(Kind::File, 0).clone();
     assert_eq!(Path::new(&remaining.value), root.join("first.txt"));
-    let row = history_label(&mut app, &ctx, &remaining.value);
+    let row = history_row(&mut app, &ctx, "first.txt");
     click(&mut app, &ctx, row);
     ready(&mut app);
     assert_eq!(app.browser.folder(), root);
@@ -1755,7 +1775,7 @@ fn editor_tree_switches_files_and_protects_edits() {
     let b = tree_pos(&mut app, &ctx, "b.txt");
     click(&mut app, &ctx, b);
     assert_eq!(app.browser.selection(), vec![root.join("b.txt")]);
-    click(&mut app, &ctx, pos2(390., 204.));
+    click(&mut app, &ctx, pos2(390., 304.));
     frame(&mut app, &ctx, vec![Event::Text(" edit".into())]);
     let a = tree_pos(&mut app, &ctx, "a.txt");
     click(&mut app, &ctx, a);
@@ -1821,6 +1841,84 @@ fn png_export_uses_full_resolution_preview_after_external_change() {
     assert_eq!(copy.dimensions(), (48, 1920));
     assert_eq!(copy.get_pixel(47, 0), original.get_pixel(0, 0));
     assert_eq!(image::image_dimensions(&file).unwrap(), (25, 25));
+}
+
+// The top path dropdown lists both recent folders and recent files and reopens files via open_recent.
+#[test]
+fn gui_top_path_dropdown_unifies_folders_and_files() {
+    use crate::history::Kind;
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let child = root.join("child");
+    let note = root.join("note.txt");
+    fs::create_dir(&child).unwrap();
+    fs::write(&note, "hello").unwrap();
+    let (ctx, mut app) = make_app(root);
+    app.recents().Visit(Kind::File, &note);
+    app.visit(&ctx, child);
+    ready(&mut app);
+    frame(&mut app, &ctx, vec![]);
+    click(&mut app, &ctx, pos2(778., 26.));
+    let row = history_row(&mut app, &ctx, "note.txt");
+    click(&mut app, &ctx, row);
+    ready(&mut app);
+    assert_eq!(app.browser.folder(), root);
+    assert_eq!(app.viewing(), Some(note.as_path()));
+}
+
+// F4 / Edit on a supported image opens the image preview instead of failing as UTF-8 text.
+#[test]
+fn gui_edit_shortcut_opens_image_preview() {
+    let dir = tempdir().unwrap();
+    let img = dir.path().join("photo.jpg");
+    image::RgbImage::new(16, 12).save(&img).unwrap();
+    let (ctx, mut app) = make_app(dir.path());
+    app.browser.select(0, false, false);
+    tap(&mut app, &ctx, Key::F4);
+    assert!(app.error.is_none());
+    assert!(app.editor.is_none());
+    assert_eq!(app.preview_path(), Some(img.as_path()));
+}
+
+// Long recent paths are trimmed on the left with ".../" while keeping the filename intact.
+#[test]
+fn recent_paths_left_trim_with_ellipsis() {
+    let dir = tempdir().unwrap();
+    let (ctx, mut app) = make_app(dir.path());
+    let long_path = r"C:\Users\example\Documents\Projects\Alpha\Beta\Gamma\Delta\report-final.txt";
+    app.recents()
+        .Visit(crate::history::Kind::File, Path::new(long_path));
+    frame(&mut app, &ctx, vec![]);
+    click(&mut app, &ctx, pos2(778., 26.));
+    let output = ctx.run(RawInput::default(), |ctx| app.draw(ctx));
+    assert!(output.shapes.iter().any(|shape| {
+        matches!(&shape.shape, Shape::Text(t)
+            if t.galley.text().starts_with(".../")
+                && t.galley.text().ends_with("report-final.txt"))
+    }));
+}
+
+// Enabling "Icons only in toolbar" hides text labels for toolbar commands.
+#[test]
+fn icons_only_toolbar_hides_text_labels() {
+    let dir = tempdir().unwrap();
+    let (ctx, mut app) = make_app(dir.path());
+    app.set_icons_only(true);
+    let output = ctx.run(
+        RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1120., 720.))),
+            ..Default::default()
+        },
+        |ctx| app.draw(ctx),
+    );
+    let has_toolbar_text = |text: &str| {
+        output.shapes.iter().any(|shape| {
+            matches!(&shape.shape, Shape::Text(t) if t.pos.y >= 52. && t.pos.y < 100. && t.galley.text() == text)
+        })
+    };
+    assert!(!has_toolbar_text("New folder"));
+    assert!(!has_toolbar_text("Sort"));
+    assert!(!has_toolbar_text("View"));
 }
 
 //-------------------------------------------------------------------------------------------------

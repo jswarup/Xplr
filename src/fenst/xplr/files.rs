@@ -135,12 +135,7 @@ pub fn list(path: &Path) -> io::Result<Vec<Entry>> {
 
 pub fn folders(path: &Path) -> io::Result<Vec<(PathBuf, bool)>> {
     if let Some(root) = crate::archive::Root(path) {
-        let mut dirs: Vec<_> = crate::archive::List(root, path)?
-            .into_iter()
-            .filter(|e| e.folder)
-            .collect();
-        dirs.sort_by(|a, b| a.key.cmp(&b.key));
-        return Ok(dirs.into_iter().map(|e| (e.path, e.hidden)).collect());
+        return crate::archive::ListFolders(root, path);
     }
     if crate::platform::is_pc(path) {
         return Ok(crate::platform::drives()

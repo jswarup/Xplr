@@ -47,23 +47,30 @@ fn count(n: usize) -> String {
 impl Explorer {
     pub fn draw(&mut self, ctx: &Context) {
         self.poll();
-        if self.editor.is_none() && self.preview_path().is_none() {
-            if !Popup::is_any_open(ctx) {
-                self.shortcuts(ctx);
-            }
-            let tools = if self.classic { 72. } else { 48. };
-            TopBottomPanel::top("commands")
-                .exact_height(52. + tools)
-                .frame(Frame::NONE.fill(WHITE))
-                .show(ctx, |ui| {
-                    if self.busy() || self.dialog.is_some() {
-                        ui.disable();
-                    }
-                    let r = ui.max_rect();
-                    self.navigation(ui, r.with_max_y(r.top() + 52.));
-                    self.toolbar(ui, r.with_min_y(r.top() + 52.));
-                });
+        let viewing = self.editor.is_some() || self.preview_path().is_some();
+        if !viewing && !Popup::is_any_open(ctx) {
+            self.shortcuts(ctx);
         }
+        let tools = if self.classic && !self.icons_only() {
+            72.
+        } else {
+            48.
+        };
+        TopBottomPanel::top("commands")
+            .exact_height(52. + tools)
+            .frame(Frame::NONE.fill(WHITE))
+            .show(ctx, |ui| {
+                if self.busy()
+                    || self.dialog.is_some()
+                    || self.preview.expanded()
+                    || self.preview.saving()
+                {
+                    ui.disable();
+                }
+                let r = ui.max_rect();
+                self.navigation(ui, r.with_max_y(r.top() + 52.));
+                self.toolbar(ui, r.with_min_y(r.top() + 52.));
+            });
         let max_side = (ctx.content_rect().width() - 560.).clamp(162., 520.);
         SidePanel::left("folders")
             .default_width(240.)

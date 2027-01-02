@@ -45,6 +45,7 @@ pub struct Explorer {
     _compact: bool,
     _extensions: bool,
     _click_preview: bool,
+    _icons_only: bool,
     _recents: History,
     _archive: Option<PathBuf>,
     _reopen: Option<Item>,
@@ -81,6 +82,7 @@ impl Explorer {
             _compact: crate::platform::browse_flag("compact"),
             _extensions: crate::platform::browse_flag("extensions"),
             _click_preview: crate::platform::browse_flag("click-preview"),
+            _icons_only: crate::platform::browse_flag("icons-only"),
             _recents: History::default(),
             _archive: None,
             _reopen: None,
@@ -214,8 +216,16 @@ impl Explorer {
         self._click_preview = enabled;
     }
 
+    pub fn icons_only(&self) -> bool {
+        self._icons_only
+    }
+
+    pub fn set_icons_only(&mut self, enabled: bool) {
+        self._icons_only = enabled;
+    }
+
     // Compare choices across a frame without saving defaults just because the user navigated.
-    fn browse_preferences(&self) -> [(&'static str, &'static str); 6] {
+    fn browse_preferences(&self) -> [(&'static str, &'static str); 7] {
         let flag = |enabled| if enabled { "on" } else { "off" };
         [
             ("view", self._view.name()),
@@ -224,6 +234,7 @@ impl Explorer {
             ("extensions", flag(self.extensions())),
             ("hidden", flag(self.browser.show_hidden())),
             ("click-preview", flag(self.click_preview())),
+            ("icons-only", flag(self.icons_only())),
         ]
     }
 
@@ -591,10 +602,19 @@ impl Explorer {
         if self.archive().is_some() {
             return;
         }
-        if let [path] = self.browser.selection().as_slice() {
-            match crate::editor::Editor::open(path) {
+        if self.browser.selected_count() == 1
+            && let Some(pos) = self.browser.first_selected()
+        {
+            let entry = self.browser.entry(pos);
+            if crate::preview::supported(entry) {
+                self._preview_path = Some(entry.path.clone());
+                self.error = None;
+                return;
+            }
+            let path = entry.path.clone();
+            match crate::editor::Editor::open(&path) {
                 Ok(editor) => {
-                    self._recents.Visit(Kind::File, path);
+                    self._recents.Visit(Kind::File, &path);
                     self.editor = Some(editor);
                 }
                 Err(e) => self.error = Some(format!("Cannot edit {}. {e}", path.display())),
@@ -698,6 +718,17 @@ impl Explorer {
                         Key::ArrowLeft if self.columns > 1 => self.browser.step(-1, m.shift),
                         Key::ArrowRight if self.columns > 1 => self.browser.step(1, m.shift),
                         Key::Space if m.is_none() => self.view_selected(ctx),
+                        Key::Enter
+                            if m.alt
+                                && self.browser.selected_count() == 1
+                                && self.archive().is_none() =>
+                        {
+                            let pos = self.browser.first_selected().unwrap();
+                            let entry = self.browser.entry(pos);
+                            if !entry.folder && crate::archive::Supported(&entry.path) {
+                                self.open_external(&entry.path.clone());
+                            }
+                        }
                         Key::Enter if self.browser.selected_count() == 1 => {
                             self.open(ctx, self.browser.first_selected().unwrap())
                         }
